@@ -1,28 +1,21 @@
 /*
- * SMART BRAKE LIGHT - firmware v0.2.0
+ * SMART BRAKE LIGHT - firmware v0.3.0
  * Knibbaz, July 2026
  *
- * Runs NOW on:   ESP-WROOM-32 + WS2812 LED ring (8/12/16/24 leds)
+ * Runs NOW on:   ESP-WROOM-32 + WS2812 LED ring + BMI160
  * Runs LATER on: ESP32-C3 + WS2812B strip 144/m + BMI160
  *
- * Without a BMI160 connected it automatically starts in DEMO mode:
- * a simulated brake wave, so the LED ring and the full BLE structure
- * can be tested with the nRF Connect app.
+ * Without a BMI160 connected it automatically starts in DEMO mode.
  *
- * New in v0.2.0:
- *   - Written for NimBLE-Arduino 2.x (new callback signatures)
- *   - Unique device name per unit: "Remlicht-XXXX" (last MAC bytes)
- *   - User-facing alias stored in NVS, editable via the Config characteristic
- *   - BLE security: bonding with passkey. Anyone may watch telemetry,
- *     only the bonded owner can write Config and Commands
- *   - UNPAIR command to remove all bonds (e.g. when selling the light)
+ * New in v0.3.0:
+ *   - DEV_MODE compile flag. Set to 0 for production builds!
+ *       DEV_MODE 1: firmware version in the BLE name ("Remlicht-A1B2 d0.3.0"),
+ *                   rich telemetry (raw gravity estimate, free heap),
+ *                   no pairing required for writes (fast iteration)
+ *       DEV_MODE 0: clean name, lean telemetry, writes require bonding + PIN
  *
- * Required libraries (Library Manager):
- *   - FastLED
- *   - NimBLE-Arduino 2.x
- *
- * Flashing: select a partition scheme WITH OTA, e.g.
- * "Minimal SPIFFS (1.9MB APP with OTA)". Mandatory for OTA updates.
+ * Required libraries: FastLED, NimBLE-Arduino 2.x
+ * Partition scheme:   "Minimal SPIFFS (1.9MB APP with OTA)" (mandatory)
  */
 
 #include <Arduino.h>
@@ -34,16 +27,22 @@
 #include <HTTPUpdate.h>
 #include <esp_mac.h>
 
+// ================== BUILD MODE ==================
+#define DEV_MODE 1   // <-- 0 for production builds. Test at least once with 0 before release!
+
 // ================== HARDWARE CONFIG ==================
 // WROOM-32 (now):   LED_PIN 4, SDA 21, SCL 22, WAKE_PIN 33
 // ESP32-C3 (later): LED_PIN 4, SDA 8,  SCL 9,  WAKE_PIN 3 (GPIO0-5 = wake-capable)
+// NOTE: avoid GPIO12 for I2C on the WROOM-32: it is a bootstrap pin and a
+// peripheral pulling it high during reset can prevent the board from booting.
+// Safe alternatives: 21, 22, 25, 26, 27, 32, 33.
 #define LED_PIN        4
 #define NUM_LEDS       24      // <-- set to the number of leds on your ring (8/12/16/24)
 #define I2C_SDA        21
 #define I2C_SCL        22
 #define BMI_INT1_PIN   33      // INT1 of the BMI160, required for wake-from-sleep
 
-#define FW_VERSION     "0.2.0"
+#define FW_VERSION     "0.3.0"
 #define DEVICE_NAME    "Remlicht"   // prefix; full name becomes "Remlicht-XXXX"
 
 // Pairing PIN. Hardcoded for the prototype.
@@ -51,12 +50,19 @@
 // factory flashing and print it on a sticker in the package.
 #define PAIRING_PIN    482913
 
+// Write properties: open in dev, bonded-only in production
+#if DEV_MODE
+  #define WRITE_PROPS (NIMBLE_PROPERTY::WRITE)
+#else
+  #define WRITE_PROPS (NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN)
+#endif
+
 // ================== BLE UUIDs (the fixed contract with the app) ==================
 // Generated once. NEVER change these: the app is built on them.
 #define UUID_SERVICE   "8f1d0001-4b3a-4e6f-9c2d-7a5e1b8c3d40"
 #define UUID_TELEMETRY "8f1d0002-4b3a-4e6f-9c2d-7a5e1b8c3d40"  // notify (open)
-#define UUID_CONFIG    "8f1d0003-4b3a-4e6f-9c2d-7a5e1b8c3d40"  // read open, write bonded only
-#define UUID_COMMAND   "8f1d0004-4b3a-4e6f-9c2d-7a5e1b8c3d40"  // write bonded only
+#define UUID_CONFIG    "8f1d0003-4b3a-4e6f-9c2d-7a5e1b8c3d40"  // read open, write per WRITE_PROPS
+#define UUID_COMMAND   "8f1d0004-4b3a-4e6f-9c2d-7a5e1b8c3d40"  // write per WRITE_PROPS
 #define UUID_DEVINFO   "8f1d0005-4b3a-4e6f-9c2d-7a5e1b8c3d40"  // read (open)
 
 // ================== BMI160 registers (minimal driver, no library needed) ==================
@@ -140,7 +146,7 @@ void calSave() {
 
 // ================== Global state ==================
 CRGB leds[NUM_LEDS];
-char deviceName[20];             // "Remlicht-XXXX", built from the MAC address
+char deviceName[32];             // "Remlicht-XXXX" (+ " dX.Y.Z" in dev mode)
 bool demoMode = false;           // true when no BMI160 was found
 uint8_t bmiAddr = 0;
 float brakeG = 0;                // current filtered brake force in g
@@ -356,12 +362,21 @@ void bleStart() {
   // lives in the Config characteristic and can change freely.
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_BT);
-  snprintf(deviceName, sizeof(deviceName), "%s-%02X%02X", DEVICE_NAME, mac[4], mac[5]);
+#if DEV_MODE
+  // Dev builds advertise the firmware version too: "Remlicht-A1B2 d0.3.0".
+  // Keep the total under ~26 chars or it won't fit the advertisement.
+  snprintf(deviceName, sizeof(deviceName), "%s-%02X%02X d%s",
+           DEVICE_NAME, mac[4], mac[5], FW_VERSION);
+#else
+  snprintf(deviceName, sizeof(deviceName), "%s-%02X%02X",
+           DEVICE_NAME, mac[4], mac[5]);
+#endif
 
   NimBLEDevice::init(deviceName);
 
-  // Security: bonding with a passkey shown/known by the owner.
-  // bonding=true, MITM protection=true, secure connections=true
+  // Security: bonding with a passkey known by the owner.
+  // In DEV_MODE the write characteristics don't enforce it (fast iteration),
+  // but the security stack stays configured so production behaviour is close.
   NimBLEDevice::setSecurityAuth(true, true, true);
   NimBLEDevice::setSecurityPasskey(PAIRING_PIN);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
@@ -373,23 +388,21 @@ void bleStart() {
   // and convenient for demos), but cannot change anything.
   chTelemetry = svc->createCharacteristic(UUID_TELEMETRY, NIMBLE_PROPERTY::NOTIFY);
 
-  // Config: reading is open, writing requires an encrypted, authenticated
-  // (bonded) connection. Strangers can look but cannot touch.
+  // Config: reading is open, writing per WRITE_PROPS (bonded-only in production).
   chConfig = svc->createCharacteristic(UUID_CONFIG,
-      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
-      NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
+      NIMBLE_PROPERTY::READ | WRITE_PROPS);
   chConfig->setCallbacks(new CfgCallback());
   chConfig->setValue(configJson().c_str());
 
-  // Commands: bonded owner only.
-  NimBLECharacteristic *chCmd = svc->createCharacteristic(UUID_COMMAND,
-      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
+  // Commands: per WRITE_PROPS (bonded-only in production).
+  NimBLECharacteristic *chCmd = svc->createCharacteristic(UUID_COMMAND, WRITE_PROPS);
   chCmd->setCallbacks(new CmdCallback());
 
   chDevInfo = svc->createCharacteristic(UUID_DEVINFO, NIMBLE_PROPERTY::READ);
-  char info[140];
-  snprintf(info, sizeof(info), "{\"fw\":\"%s\",\"hw\":\"proto-wroom32\",\"name\":\"%s\",\"demo\":%s,\"gps\":false}",
-           FW_VERSION, deviceName, demoMode ? "true" : "false");
+  char info[160];
+  snprintf(info, sizeof(info),
+           "{\"fw\":\"%s\",\"hw\":\"proto-wroom32\",\"name\":\"%s\",\"dev\":%s,\"demo\":%s,\"gps\":false}",
+           FW_VERSION, deviceName, DEV_MODE ? "true" : "false", demoMode ? "true" : "false");
   chDevInfo->setValue(info);
 
   svc->start();
@@ -445,6 +458,9 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\nSmart brake light " FW_VERSION);
+#if DEV_MODE
+  Serial.println("*** DEV_MODE build: not for release! ***");
+#endif
 
   configLoad();
   calLoad();
@@ -484,9 +500,18 @@ void loop() {
   // telemetry 10x per second
   if (millis() - prevTelemetry > 100) {
     prevTelemetry = millis();
-    char t[110];
+    char t[200];
+#if DEV_MODE
+    // Rich dev telemetry: gravity estimate per axis + free heap.
+    // Flat and still on the desk this should read gx~0, gy~0, gz~1.00.
+    snprintf(t, sizeof(t),
+      "{\"g\":%.3f,\"braking\":%s,\"demo\":%s,\"gx\":%.2f,\"gy\":%.2f,\"gz\":%.2f,\"heap\":%u}",
+      brakeG, brakeG > cfg.thresholdLight ? "true" : "false",
+      demoMode ? "true" : "false", gravX, gravY, gravZ, ESP.getFreeHeap());
+#else
     snprintf(t, sizeof(t), "{\"g\":%.3f,\"braking\":%s,\"demo\":%s}",
-             brakeG, brakeG > cfg.thresholdLight ? "true" : "false", demoMode ? "true" : "false");
+      brakeG, brakeG > cfg.thresholdLight ? "true" : "false", demoMode ? "true" : "false");
+#endif
     chTelemetry->setValue(t);
     chTelemetry->notify();
   }

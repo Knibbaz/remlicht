@@ -156,6 +156,7 @@ char deviceName[32];   // "Remlicht-XXXX" (+ " dX.Y.Z" in dev mode)
 bool demoMode = false; // true when no IMU was found
 float brakeG = 0;                           // current filtered brake force in g
 float gravX = 0, gravY = 0, gravZ = 1.0f;   // low-pass estimate of gravity
+float lastAx = 0, lastAy = 0, lastAz = 1.0f; // most recent raw (calibrated) accel sample, for telemetry
 uint32_t lastMotion = 0;                    // millis() of last significant motion
 bool otaRequested = false;
 String otaSsid, otaPass, otaUrl;
@@ -170,6 +171,7 @@ uint8_t imuAddr = 0;
 #define MPU_ADDR 0x68
 #define MPU_REG_PWR_MGMT_1 0x6B
 #define MPU_REG_ACCEL_XOUT_H 0x3B
+#define MPU_REG_WHO_AM_I 0x75
 #define MPU_LSB_PER_G 16384.0f
 
 // -- BMI160 Registers --
@@ -197,12 +199,15 @@ bool i2cRead(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
 }
 
 bool mpuInit() {
-  Wire.beginTransmission(MPU_ADDR);
-  if (Wire.endTransmission() != 0) return false;
-  
+  // BMI160 can also sit at 0x68, so a bare ACK isn't enough to identify the
+  // chip -- check WHO_AM_I first or a BMI160 gets misdetected as an MPU6050
+  // and read through the wrong register map (garbage brakeG readings).
+  uint8_t who = 0;
+  if (!i2cRead(MPU_ADDR, MPU_REG_WHO_AM_I, &who, 1) || who != MPU_ADDR) return false;
+
   // Wake up MPU6050
   if (!i2cWrite(MPU_ADDR, MPU_REG_PWR_MGMT_1, 0x00)) return false;
-  
+
   imuAddr = MPU_ADDR;
   return true;
 }
@@ -278,6 +283,7 @@ void updateBrakeDetection(float dt) {
   }
   
   if (!imuReadAccel(ax, ay, az)) return;
+  lastAx = ax; lastAy = ay; lastAz = az;
 
   // track motion for the sleep logic
   float total = fabsf(ax) + fabsf(ay) + fabsf(az);
@@ -318,6 +324,7 @@ void updateLeds() {
   // LOGIC: Are we braking less or not anymore? Check if the hold time has elapsed.
   else if (millis() - holdTimer > cfg.holdMs) {
     holdF = actualF; // Time is up, let the light drop back to the actual value
+    holdTimer = millis(); // Reset so a further decrease gets its own full hold period
   }
 
   // From here on, we use 'holdF' instead of 'f' to render the LEDs
@@ -600,12 +607,13 @@ void loop() {
     char t[200];
     
     #if DEV_MODE
-    // Rich dev telemetry: gravity estimate per axis + free heap.
-    // Flat and still on the desk this should read gx~0, gy~0, gz~1.00.
+    // Rich dev telemetry: raw accel + gravity estimate per axis + free heap.
+    // Flat and still on the desk this should read gx~0, gy~0, gz~1.00 and
+    // ax/ay/az should match gx/gy/gz closely (no motion, no braking).
     snprintf(t, sizeof(t),
-             "{\"g\":%.3f,\"braking\":%s,\"demo\":%s,\"gx\":%.2f,\"gy\":%.2f,\"gz\":%.2f,\"heap\":%u}",
+             "{\"g\":%.3f,\"braking\":%s,\"demo\":%s,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"gx\":%.2f,\"gy\":%.2f,\"gz\":%.2f,\"heap\":%u}",
              brakeG, brakeG > cfg.thresholdLight ? "true" : "false",
-             demoMode ? "true" : "false", gravX, gravY, gravZ, ESP.getFreeHeap());
+             demoMode ? "true" : "false", lastAx, lastAy, lastAz, gravX, gravY, gravZ, ESP.getFreeHeap());
     #else
     snprintf(t, sizeof(t), "{\"g\":%.3f,\"braking\":%s,\"demo\":%s}",
              brakeG, brakeG > cfg.thresholdLight ? "true" : "false", demoMode ? "true" : "false");

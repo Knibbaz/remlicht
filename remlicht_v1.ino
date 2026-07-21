@@ -168,6 +168,13 @@ ImuType activeImu = IMU_NONE;
 uint8_t imuAddr = 0;
 
 // -- MPU6050 Registers --
+// Counts-to-g conversion: both chips output a signed 16-bit two's-complement
+// count per axis, spanning the chip's configured full-scale range over the
+// full int16 span [-32768, 32767]. For a full-scale range of +/-R g, that's
+// LSB_PER_G = 32768 / R.
+// MPU6050 here runs at its power-on-reset default full-scale range of +/-2g
+// (ACCEL_CONFIG register is never touched, so the default stands):
+//   LSB_PER_G = 32768 / 2 = 16384.
 #define MPU_ADDR 0x68
 #define MPU_REG_PWR_MGMT_1 0x6B
 #define MPU_REG_ACCEL_XOUT_H 0x3B
@@ -175,6 +182,8 @@ uint8_t imuAddr = 0;
 #define MPU_LSB_PER_G 16384.0f
 
 // -- BMI160 Registers --
+// bmiInit() explicitly sets ACC_RANGE = 0x05, which per the BMI160 datasheet
+// selects the +/-4g range, so here: LSB_PER_G = 32768 / 4 = 8192.
 #define BMI160_ADDR1  0x68
 #define BMI160_ADDR2  0x69
 #define REG_CHIPID    0x00     // should read 0xD1
@@ -267,13 +276,33 @@ bool imuReadAccel(float &ax, float &ay, float &az) {
 // ================== Brake detection ==================
 // Mounting convention v1: the sensor's X axis points in the direction of travel.
 // Gravity is tracked with a slow low-pass filter and subtracted from the
-// measurement. Standing still on a slope or tilting the housing therefore
-// gives NO brake signal (tilt-proof).
+// measurement. Standing still on a slope gives NO brake signal. Fast tilts of
+// the housing are additionally rejected via a total-magnitude check (see
+// below) since gravity tracking alone lags behind a quick reorientation.
+//
+// ---- MATH NOTE: discrete exponential moving average (EMA) as a low-pass ----
+// Every filter in this file (gravity tracking here, and the brakeG filter
+// below, and the demo-mode filter) uses the same recurrence:
+//     y[n] = y[n-1] + alpha * (x[n] - y[n-1]),   alpha = min(1, dt / tau)
+// This is the forward-Euler discretization of the continuous 1st-order
+// low-pass / RC differential equation  dy/dt = (x - y) / tau, with time
+// constant tau (seconds) and cutoff frequency f_c = 1 / (2*pi*tau).
+// The discretization is only a good approximation of the continuous filter
+// when dt << tau; the main loop runs at ~100 Hz (dt ~= 0.01 s), so for the
+// tau = 2 s gravity filter dt/tau ~= 0.005, safely in the valid regime. For
+// cfg.filterMs (typically 100-180 ms) the same holds since dt (10 ms) is
+// still roughly one order of magnitude below tau (0.1-0.18 s).
 void updateBrakeDetection(float dt) {
   float ax, ay, az;
 
   if (demoMode) {
-    // Simulated brake wave: a braking event of varying force every 4 seconds
+    // Simulated brake wave, purely for demoing without hardware:
+    // - force(t) = 0.1 + 0.35 * (0.5 + 0.5*sin(0.37 t)) is a slow envelope
+    //   oscillating between 0.1 g and 0.45 g with period 2*pi/0.37 ~= 17.0 s.
+    // - Every 4 s (wave = t mod 4), for the first 1.2 s of that window, a
+    //   single half-sine pulse sin(wave/1.2 * pi) (argument sweeps 0..pi, so
+    //   the pulse rises smoothly from 0 to a peak and back to 0) is scaled by
+    //   force(t) to produce one synthetic braking event per cycle.
     float t = millis() / 1000.0f;
     float wave = fmodf(t, 4.0f);
     float force = 0.1f + 0.35f * (0.5f + 0.5f * sinf(t * 0.37f));
@@ -281,27 +310,76 @@ void updateBrakeDetection(float dt) {
     brakeG += (sim - brakeG) * min(1.0f, dt * 1000.0f / cfg.filterMs);
     return;
   }
-  
+
   if (!imuReadAccel(ax, ay, az)) return;
   lastAx = ax; lastAy = ay; lastAz = az;
 
-  // track motion for the sleep logic
+  // track motion for the sleep logic: total is the L1 norm (sum of absolute
+  // values) of the raw accel vector, not the true (rotation-invariant) L2
+  // magnitude -- it's a cheap proxy that is "hovers near 1 at rest, deviates
+  // under any motion or reorientation", which is all the sleep timer needs.
+  // (Contrast with `mag` below, which deliberately uses the true L2 norm
+  // because the tilt-rejection math depends on exact rotation-invariance.)
   float total = fabsf(ax) + fabsf(ay) + fabsf(az);
   if (fabsf(total - 1.0f) > 0.06f) lastMotion = millis();
 
-  // slowly track gravity (time constant ~2 s)
+  // Gravity tracking: EMA of the raw accel vector with tau = 2 s (see MATH
+  // NOTE above). At rest (or under constant orientation/velocity), ax/ay/az
+  // consists only of the gravity-reaction vector, so this converges to it.
+  // A step change in orientation (a tilt) reaches (1 - 1/e) ~= 63% of the
+  // way to the new value after 1 tau = 2 s, and ~95% after 3*tau = 6 s --
+  // i.e. it deliberately lags fast reorientations. That lag window is
+  // exactly what the magnitude gate below defends against.
   float aG = min(1.0f, dt / 2.0f);
   gravX += (ax - gravX) * aG;
   gravY += (ay - gravY) * aG;
   gravZ += (az - gravZ) * aG;
 
-  // linear (gravity-free) acceleration
+  // Linear (gravity-free) acceleration along the direction of travel: this is
+  // ax high-pass filtered by subtracting its own low-pass (gravity) estimate,
+  // i.e. lx = ax - LP(ax). Physically it's meant to isolate the vehicle's true
+  // kinematic acceleration, assuming X stays aligned with the direction of
+  // travel and gravX has converged to the current tilt/slope.
   float lx = ax - gravX;
-  
+
   // braking = deceleration along the direction of travel (negative X)
   float raw = max(0.0f, -lx);
-  
-  // low-pass filter against bumps and vibration
+
+  // ---- Tilt-rejection (magnitude gate) ----
+  // Physical model: the accelerometer measures the specific force vector
+  // a = g_hat + a_lin, where g_hat is the (unit, 1g) reaction to gravity in
+  // the sensor's current orientation, and a_lin is the vehicle's true
+  // kinematic acceleration in the inertial frame.
+  //   |a|^2 = |g_hat|^2 + 2 (g_hat . a_lin) + |a_lin|^2 = 1 + 2(g_hat.a_lin) + |a_lin|^2
+  // On level ground with braking purely along the horizontal direction of
+  // travel, g_hat (vertical) and a_lin (horizontal) are ~orthogonal, so the
+  // cross term g_hat.a_lin ~= 0 and, with lx ~= |a_lin| for lx >= 0:
+  //   |a| ~= sqrt(1 + lx^2)  =>  bump := |a| - 1 ~= lx^2 / 2   (Taylor series
+  //   sqrt(1+x) - 1 ~= x/2 for small x, here x = lx^2, error O(lx^4)).
+  // Pure ROTATION (tilting the housing) has a_lin = 0: it only redistributes
+  // g_hat's components across ax/ay/az (so lx can swing hard), but |a| stays
+  // exactly 1 (magnitude is rotation-invariant) -- so the bump predicted by
+  // the lx-only formula above will NOT show up in the actually measured |a|.
+  // `confidence` is the ratio of measured bump to the bump a real deceleration
+  // of this size should have produced; genuine braking scores ~1, a pure
+  // tilt scores ~0, and raw is scaled down accordingly. Note `mag` is
+  // computed from the CURRENT raw sample only (not gravX/Y/Z), so unlike
+  // `lx` it needs no convergence time and is immune to the gravity-filter lag
+  // entirely -- it also covers the lag window noted above.
+  // Known assumption to validate: this derivation assumes g_hat and a_lin are
+  // orthogonal, which only holds exactly on level ground with travel-axis-
+  // aligned braking. On a slope, or for lateral/vertical accelerations, the
+  // cross term is nonzero and the gate's confidence estimate picks up a
+  // (typically small, sign-dependent) systematic bias.
+  float mag = sqrtf(ax * ax + ay * ay + az * az);
+  float actualBump = max(0.0f, mag - 1.0f);
+  float expectedBump = max(1e-4f, 0.5f * lx * lx);
+  float confidence = constrain(actualBump / expectedBump, 0.0f, 1.0f);
+  raw *= confidence;
+
+  // low-pass filter against bumps and vibration (EMA, tau = cfg.filterMs/1000
+  // seconds; see MATH NOTE above -- dt*1000/filterMs is dt(s)/tau(s) since
+  // filterMs is in milliseconds).
   brakeG += (raw - brakeG) * min(1.0f, dt * 1000.0f / cfg.filterMs);
 }
 
@@ -310,17 +388,29 @@ void updateLeds() {
   static float holdF = 0;        // Remembers the maximum brake force
   static uint32_t holdTimer = 0; // Keeps track of the time
 
+  // Piecewise-linear ramp mapping brakeG (in g) onto a dimensionless 0..1
+  // display force: 0 at/below thresholdLight, rising linearly to 1 at
+  // thresholdHard, clamped at 1 above that.
+  //   actualF = clamp((brakeG - thresholdLight) / (thresholdHard - thresholdLight), 0, 1)
   float actualF = 0; // The actual, current brake force b/w 0.0 and 1.0
   if (brakeG > cfg.thresholdLight) {
     actualF = min(1.0f, (brakeG - cfg.thresholdLight) / (cfg.thresholdHard - cfg.thresholdLight));
   }
 
-  // LOGIC: Are we braking harder or maintaining brake pressure? 
+  // Peak-hold with per-decrease re-arming timeout (not a filter -- exact
+  // millis() comparisons, no smoothing): holdF instantly tracks actualF while
+  // it is rising (or steady), latching the timestamp of that peak. Once
+  // actualF drops below the held peak, holdF stays pinned at the peak value
+  // until cfg.holdMs has elapsed since the last update, at which point holdF
+  // snaps down to the (then-current) actualF and the timer restarts -- so a
+  // gradual release produces a staircase of holdMs-long steps rather than one
+  // hold followed by live tracking.
+  // LOGIC: Are we braking harder or maintaining brake pressure?
   // Instantly update the display and start/reset the timer!
   if (actualF >= holdF && actualF > 0) {
     holdF = actualF;
     holdTimer = millis();
-  } 
+  }
   // LOGIC: Are we braking less or not anymore? Check if the hold time has elapsed.
   else if (millis() - holdTimer > cfg.holdMs) {
     holdF = actualF; // Time is up, let the light drop back to the actual value
@@ -329,7 +419,10 @@ void updateLeds() {
 
   // From here on, we use 'holdF' instead of 'f' to render the LEDs
   if (cfg.profile == 0) {
-    // CAR PROFILE: All LEDs on, brightness scales with brake force
+    // CAR PROFILE: All LEDs on, brightness scales with brake force.
+    // Linear map holdF in [0,1] -> brightness in [90,255] (8-bit PWM range);
+    // 90 is the dimmest visible level chosen for the just-triggered case
+    // (holdF -> 0+), 255 is max brightness at holdF = 1 (thresholdHard).
     uint8_t level = 90 + (uint8_t)(165 * holdF); // brighter the harder you brake
     
     if (holdF > 0) {
@@ -339,7 +432,9 @@ void updateLeds() {
         fill_solid(leds, NUM_LEDS, CRGB::Black); // Turn off if not braking
     }
   } else {
-    // BIKE PROFILE: Rising red bar, number of LEDs scales with brake force
+    // BIKE PROFILE: Rising red bar, number of LEDs scales with brake force.
+    // Linear map holdF in [0,1] -> lit count in [0, NUM_LEDS], rounded to the
+    // nearest integer LED count.
     int lit = (int)roundf(holdF * NUM_LEDS);
     for (int i = 0; i < NUM_LEDS; i++) {
       if (i < lit) {
@@ -389,6 +484,18 @@ bool jsonGetS(const String &s, const char *key, char *out, size_t outLen) {
   return true;
 }
 
+// Bias-only (zeroth-order) calibration: assumes the vehicle is stationary on
+// level ground with the sensor mounted per convention (X forward, Y lateral,
+// Z up), so the TRUE mean reading over the sample window should be exactly
+// (0, 0, 1) g. calOffX/Y/Z is simply that expected vector subtracted from the
+// measured sample mean (a Monte-Carlo estimate of the true bias, with
+// estimator variance decreasing as 1/n over n=200 samples):
+//   calOff = mean(raw_samples) - (0, 0, 1)
+// and imuReadAccel() later applies it as ax = raw/LSB_PER_G - calOffX, etc.
+// This corrects constant sensor bias and small mounting misalignment (a
+// fixed tilt reads as a nonzero X/Y offset here), but NOT scale-factor error
+// or non-orthogonality between axes -- a full 6-orientation calibration would
+// be needed for those, which this firmware does not implement.
 void runCalibration() {
   if (demoMode) return;
   // Vehicle must be stationary on level ground! Average 200 samples.

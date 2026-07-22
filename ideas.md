@@ -1,0 +1,7 @@
+Maar gooi dit project absoluut niet in de prullenbak!
+Je hebt nu namelijk het perfecte, foutloze brein gebouwd voor een slim fiets-remlicht.
+Waar de wet voor auto's een enorm dichtgetimmerd boekwerk is, zijn de regels voor fietsers (en mountainbikes of racefietsen) véél coulanter. Dit is de perfecte plek om jouw ESP32-systeem wél legaal in te zetten:
+Geen keurmerk-stress: Op een fiets is een streng E-keurmerk voor aftermarket verlichting niet vereist op de manier waarop dat bij auto's werkt.
+Adaptief remmen mag: Zolang je een netjes rood licht naar achteren straalt, is er geen regel die verbiedt dat dat licht feller wordt of oplicht wanneer je vertraagt. Sterker nog, veel high-end e-bikes en speed-pedelecs worden tegenwoordig standaard met precies zo'n versnellingsmeter-remlicht uitgerust.
+Veiligheid: Op een fiets rem je veel vaker abrupt op de motor (bij e-bikes) of door gewoon te stoppen met trappen. Jouw MPU6050 pikt die vertraging razendsnel op en waarschuwt achterliggers nog voordat je je remhendel überhaupt hebt aangetikt.
+Je kunt de techniek die je nu op je bureau hebt liggen dus direct in een mooie, compacte en waterdichte behuizing bouwen, een kleine powerbank of 18650-batterij toevoegen, en je hebt een briljante upgrade voor onder je zadel.

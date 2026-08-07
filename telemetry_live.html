@@ -137,6 +137,23 @@
                      font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace"></textarea>
   </div>
 
+  <!-- De kalibratierit. Zie het commentaar bij calibFit() voor waarom dit
+       hier hoort en niet in de firmware. -->
+  <div class="card" id="calCard" hidden>
+    <h2>Kalibratierit</h2>
+    <div class="msg" id="calHint">Rij een paar minuten met stevig optrekken en remmen, zo veel mogelijk rechtuit. GPS moet aan staan.</div>
+    <div class="row" style="margin-top:8px">
+      <button class="act" id="btnCalStart">Start kalibratierit</button>
+      <button class="act" id="btnCalApply" disabled>Zet as op het apparaat</button>
+    </div>
+    <div id="calStats" style="margin-top:10px;display:none">
+      <div style="height:8px;background:#0b0d10;border:1px solid var(--line);border-radius:5px;overflow:hidden">
+        <div id="calBar" style="height:100%;width:0;background:var(--ok);transition:width .3s"></div>
+      </div>
+      <div class="msg" id="calNums" style="margin-top:8px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace"></div>
+    </div>
+  </div>
+
   <div class="card" id="cmdCard" hidden>
     <h2>Commando's</h2>
     <div class="row">
@@ -234,6 +251,14 @@ function onSample(s) {
     pushRow(s.braking ? 'edge_on' : 'edge_off', {});
   }
 
+  // Feed the calibration ride. Turning samples are dropped: the fit assumes
+  // the module holds one attitude relative to gravity, which a corner breaks.
+  if (calOn && s.ax !== undefined) {
+    const yaw = Math.max(Math.abs(Number(s.wx) || 0), Math.abs(Number(s.wy) || 0),
+                         Math.abs(Number(s.wz) || 0));
+    if (yaw < CAL_YAW_MAX) calEsp.push({ t, ax: Number(s.ax), ay: Number(s.ay), az: Number(s.az) });
+  }
+
   trace.push({ t, g: Number(s.g) || 0, lx: Number(s.lx) || 0 });
   const cut = t - WINDOW_S;
   while (trace.length && trace[0].t < cut) trace.shift();
@@ -263,6 +288,7 @@ async function connectBle() {
     try {
       showDevInfo(JSON.parse(dec.decode(await (await svc.getCharacteristic(INFO)).readValue())));
       $('cmdCard').hidden = false;
+      $('calCard').hidden = false;
     } catch (e) { /* DEVINFO is optional for the live view */ }
 
     const ch = await svc.getCharacteristic(TELE);
@@ -351,6 +377,8 @@ function startGps() {
     });
     post('/gps', { t: t, speed: v, lat: c.latitude, lon: c.longitude, acc: c.accuracy });
 
+    if (calOn && v !== null) calGps.push({ t, v });
+
     if (v !== null) {
       gpsTrace.push({ t, v, a: accel });
       $('rV').textContent = (v * 3.6).toFixed(1);
@@ -364,6 +392,187 @@ function startGps() {
 
   $('btnGps').textContent = 'GPS uitzetten';
   msg('GPS actief. Snelheid komt uit Doppler, ~1 Hz met een halve seconde vertraging.');
+}
+
+/* ---------- the calibration ride ----------
+
+   WHAT THIS SOLVES. The firmware learns its direction of travel from riding,
+   and resolves which way round it is from the third moment of the longitudinal
+   acceleration -- "the heavy tail is where the hard events are, and hard events
+   are braking". That holds on a bicycle, where you brake at 0.5 g and pull away
+   at 0.1 g. It does not hold in a car: measured over three real drives, braking
+   and accelerating came out near-symmetric (mean -0.082 g against +0.080 g),
+   the third moment reached 0.02 against the 0.05 it needs to commit, and the
+   axis kept whichever sign it started with. Which was backwards, so the brake
+   light fired on 8 of 9 accelerations.
+
+   WHY GPS FIXES IT FOR FREE. dv/dt from speed is SIGNED. Fitting the
+   accelerometer against it gives the direction of travel and which way round
+   it is in one step, with no assumption about braking being harder than
+   accelerating. The device cannot do this itself -- it has no speed -- which
+   is exactly why this lives on the phone.
+
+   WHAT IT DOES NOT CALIBRATE. Gyro bias and the accelerometer scale need the
+   unit to be still, not moving; the firmware measures those itself at boot and
+   whenever it notices it is stationary. A rigidly mounted unit only needs this
+   ride once, because the mounting is what it measures.
+
+   WHEN IT IS DONE. Not after a set time -- after enough SPREAD. Replaying a
+   real drive at growing lengths: 60 s of steady cruising gives 0.03 g of
+   spread, R2 0.45 and an axis 40 degrees out; the moment the spread reaches
+   0.39 g the fit lands within 7 degrees of where 4.5 minutes puts it. So the
+   gates below are on spread, fit quality and count, and the progress bar is
+   the worst of the three. */
+
+const CAL_MIN_SPREAD = 0.25;   // g of dv/dt between hardest brake and hardest pull
+const CAL_MIN_R2 = 0.60;
+const CAL_MIN_POINTS = 200;
+const CAL_YAW_MAX = 20;        // deg/s; above this the unit is turning, not tracking
+const CAL_LAG_RANGE = 2.0, CAL_LAG_STEP = 0.1;
+
+let calOn = false, calResult = null;
+const calEsp = [];   // {t, ax, ay, az}
+const calGps = [];   // {t, v}
+
+/* 4x4 Gauss-Jordan with partial pivoting. Hand-rolled for the same reason the
+   analyser's is: one solve is not worth a dependency. */
+function solve4(A, b) {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    const pv = M[c][c];
+    M[c] = M[c].map(v => v / pv);
+    for (let r = 0; r < n; r++) {
+      if (r !== c && M[r][c]) {
+        const f = M[r][c];
+        M[r] = M[r].map((v, k) => v - f * M[c][k]);
+      }
+    }
+  }
+  return M.map(row => row[n]);
+}
+
+/* Same model as telemetry_analyze.fit_axis: y ~= a.f + c over the RAW accel.
+   The intercept absorbs the constant slice of gravity the axis picks up, which
+   is what lets this work without reconstructing the firmware's gravity
+   estimate. Returns {axis, gain, r2} or null. */
+function fitAxis(pairs) {
+  if (pairs.length < CAL_MIN_POINTS) return null;
+  const A = [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]], b = [0,0,0,0];
+  for (const [a, y] of pairs) {
+    const v = [a[0], a[1], a[2], 1];
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) A[i][j] += v[i] * v[j];
+      b[i] += v[i] * y;
+    }
+  }
+  const sol = solve4(A, b);
+  if (!sol) return null;
+  const f = sol.slice(0, 3);
+  const norm = Math.hypot(f[0], f[1], f[2]);
+  if (norm < 1e-6) return null;
+  const ys = pairs.map(p => p[1]);
+  const ybar = ys.reduce((s, v) => s + v, 0) / ys.length;
+  let ssTot = 0, ssRes = 0;
+  for (const [a, y] of pairs) {
+    ssTot += (y - ybar) ** 2;
+    ssRes += (y - (a[0]*f[0] + a[1]*f[1] + a[2]*f[2] + sol[3])) ** 2;
+  }
+  return { axis: f.map(v => v / norm), gain: norm, r2: ssTot > 1e-12 ? 1 - ssRes / ssTot : 0 };
+}
+
+/* dv/dt in g at each fix, by CENTRAL difference: a backward one puts the
+   derivative half a sample late, and at 1 Hz that is 500 ms of avoidable lag
+   stacked on the lag the fix already carries. */
+function gpsAccel() {
+  const out = [];
+  for (let i = 1; i < calGps.length - 1; i++) {
+    const a = calGps[i - 1], c = calGps[i + 1];
+    if (c.t - a.t <= 0) continue;
+    out.push([calGps[i].t, ((c.v - a.v) / (c.t - a.t)) / 9.80665]);
+  }
+  return out;
+}
+
+function interpAt(series, t) {
+  if (!series.length || t < series[0][0] || t > series[series.length - 1][0]) return null;
+  let lo = 0, hi = series.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (series[m][0] <= t) lo = m; else hi = m; }
+  const [t0, v0] = series[lo], [t1, v1] = series[hi];
+  return t1 === t0 ? v0 : v0 + (v1 - v0) * (t - t0) / (t1 - t0);
+}
+
+function calibFit() {
+  const acc = gpsAccel();
+  if (acc.length < 3) return null;
+  const ys = acc.map(p => p[1]);
+  const spread = Math.max(...ys) - Math.min(...ys);
+
+  // The GPS fix describes where you were, not where you are, and how far back
+  // varies. Scanning costs nothing and leaving it uncorrected smears every
+  // brake across the fit.
+  let best = null;
+  for (let i = -CAL_LAG_RANGE / CAL_LAG_STEP; i <= CAL_LAG_RANGE / CAL_LAG_STEP; i++) {
+    const lag = i * CAL_LAG_STEP;
+    const pairs = [];
+    for (const s of calEsp) {
+      const y = interpAt(acc, s.t + lag);
+      if (y !== null) pairs.push([[s.ax, s.ay, s.az], y]);
+    }
+    const fit = fitAxis(pairs);
+    if (fit && (!best || fit.r2 > best.r2)) best = { ...fit, lag, n: pairs.length };
+  }
+  return best ? { ...best, spread } : { spread, n: calEsp.length, r2: 0, axis: null, lag: 0 };
+}
+
+function calibUpdate() {
+  if (!calOn) return;
+  const f = calibFit();
+  calResult = f;
+  if (!f) return;
+  // Progress is the WORST of the three gates, not their average: a fit with a
+  // beautiful R2 over a stretch with no braking in it is beautifully fitting
+  // nothing, and averaging would hide that behind the two gates it does pass.
+  const parts = [
+    Math.min(1, f.spread / CAL_MIN_SPREAD),
+    Math.min(1, (f.r2 || 0) / CAL_MIN_R2),
+    Math.min(1, f.n / CAL_MIN_POINTS),
+  ];
+  const done = Math.min(...parts);
+  $('calBar').style.width = (done * 100).toFixed(0) + '%';
+  $('calNums').textContent =
+    `punten ${f.n}/${CAL_MIN_POINTS}   spreiding ${f.spread.toFixed(2)}/${CAL_MIN_SPREAD} g   R2 ${(f.r2 || 0).toFixed(2)}/${CAL_MIN_R2}\n`
+    + (f.axis ? `as [${f.axis.map(v => v.toFixed(3)).join(', ')}]  lag ${f.lag >= 0 ? '+' : ''}${f.lag.toFixed(1)}s` : 'nog geen as');
+  $('calNums').style.whiteSpace = 'pre';
+
+  const ready = done >= 1 && f.axis;
+  $('btnCalApply').disabled = !ready;
+  $('calHint').textContent = ready
+    ? 'Genoeg data. Zet de as op het apparaat, of rij door om hem verder aan te scherpen.'
+    : f.spread < CAL_MIN_SPREAD
+      ? 'Te weinig verschil tussen optrekken en remmen. Trek stevig op en rem stevig af.'
+      : (f.r2 || 0) < CAL_MIN_R2
+        ? 'De fit is nog rommelig -- rij meer rechtuit, bochten tellen niet mee.'
+        : 'Nog even doorrijden.';
+}
+
+function startCal() {
+  if (calOn) {
+    calOn = false;
+    $('btnCalStart').textContent = 'Hervat kalibratierit';
+    msg('Kalibratierit gepauzeerd. De verzamelde data blijft staan.');
+    return;
+  }
+  if (!transport) { msg('Verbind eerst met de ESP32.', true); return; }
+  if (watchId === null) { msg('Zet eerst GPS aan -- zonder snelheid is er niets om tegen te ijken.', true); return; }
+  calOn = true;
+  $('calStats').style.display = 'block';
+  $('btnCalStart').textContent = 'Pauzeer';
+  msg('Kalibratierit loopt. Trek stevig op, rem stevig af, en rij zo veel mogelijk rechtuit.');
 }
 
 /* ---------- the phone's own IMU ----------
@@ -665,6 +874,16 @@ function draw() {
 $('btnBle').addEventListener('click', connectBle);
 $('btnGps').addEventListener('click', startGps);
 $('btnImu').addEventListener('click', startImu);
+$('btnCalStart').addEventListener('click', startCal);
+$('btnCalApply').addEventListener('click', () => {
+  if (!calResult || !calResult.axis) return;
+  const a = calResult.axis.map(v => v.toFixed(3)).join(',');
+  sendCmd('FWD ' + a);
+  $('calHint').textContent = 'Verstuurd. Rij verder en kijk of het remlicht nu bij remmen aangaat.';
+});
+// Refitting on every sample would be wasteful and jittery; twice a second is
+// faster than the 1 Hz stream that feeds it.
+setInterval(calibUpdate, 500);
 $('btnCsv').addEventListener('click', saveCsv);
 $('btnCsvHide').addEventListener('click', () => { $('csvCard').hidden = true; });
 $('btnCopy').addEventListener('click', async () => {

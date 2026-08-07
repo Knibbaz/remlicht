@@ -28,6 +28,18 @@ Een BMI160-telling van `8192` → `8192 / 8192.0 = 1.000 g` eveneens, ondanks
 het andere schaalgetal — dat is precies waarom de twee chips elk hun eigen
 `LSB_PER_G` nodig hebben.
 
+Voor de gyroscoop geldt dezelfde redenering met °/s in plaats van g. Beide
+chips worden expliciet op `±1000 °/s` gezet, dus ze delen één schaalgetal:
+
+```cpp
+#define GYRO_LSB_PER_DPS 32.8f   // 32768/1000 = 32.768, in de datasheets afgerond
+```
+
+`±1000` in plaats van de `±250` power-on-default van de MPU6050: een renner die
+op een helmmontage zijn hoofd omdraait haalt 250 °/s moeiteloos, en een
+verzadigde gyro bederft de geïntegreerde kantelreferentie (§4) precies op het
+moment dat die het hardst nodig is.
+
 ## 2. Kalibratie (bias-only)
 
 Aanname: voertuig stilstaand op vlakke ondergrond, sensor gemonteerd volgens
@@ -97,7 +109,12 @@ schatting:
 | 2×tau = 4 s   | `1 - e⁻² ≈ 86%` |
 | 3×tau = 6 s   | `1 - e⁻³ ≈ 95%` |
 
-Dat is de vertraging die de magnitude-gate (§5) moet opvangen.
+Dat is de vertraging die vanaf v0.4 primair door het complementaire filter (§4)
+wordt opgevangen; de magnitude-gate (§6) blijft als vangnet erachter staan.
+
+Let op: sinds v0.4 is de gravity-tracking geen kale EMA meer. De `alpha`
+hierboven wordt geschaald met een vertrouwensfactor, en er zit een
+gyro-integratiestap vóór — zie §4.
 
 **Voorbeeld — `brakeG`-filter (`cfg.filterMs`, bijv. 180 ms):**
 
@@ -108,7 +125,109 @@ brakeG += (raw - brakeG) * min(1.0f, dt * 1000.0f / cfg.filterMs);
 `dt*1000/filterMs` is `dt(s)/tau(s)` omdat `filterMs` in milliseconden staat:
 bij `dt=0.01s`, `filterMs=180` → `alpha = 10/180 ≈ 0.056`, `tau = 0.18 s`.
 
-## 4. Lineaire (zwaartekrachtvrije) versnelling
+## 4. Complementair filter op de kantelreferentie
+
+De EMA van §3 is op zichzelf een slechte kantelreferentie: de versnellingsmeter
+kan zwaartekracht niet onderscheiden van welke andere specifieke kracht dan
+ook, dus een remactie die langer duurt dan `tau` wordt gewoon *in* de
+referentie opgenomen — en daarmee uit `lx` weggefilterd. Precies het signaal
+dat je wilt meten verdwijnt.
+
+De gyroscoop heeft de omgekeerde eigenschappen. Beide worden gecombineerd.
+
+### 4.1 Gyro-propagatie
+
+De zwaartekrachtreactie `ĝ` ligt vast in het inertiaalstelsel. Gezien vanuit
+een lichaam dat met hoeksnelheid `ω` roteert, lijkt hij de andere kant op te
+draaien:
+
+```
+dg/dt|_body = -(ω × g)
+```
+
+componentsgewijs, met `ω × g = (ω_y·g_z − ω_z·g_y, ω_z·g_x − ω_x·g_z, ω_x·g_y − ω_y·g_x)`:
+
+```cpp
+px = gravX - (ry * gravZ - rz * gravY) * dt;
+py = gravY - (rz * gravX - rx * gravZ) * dt;
+pz = gravZ - (rx * gravY - ry * gravX) * dt;
+```
+
+Dit is exact over korte tijdspannes en volledig ongevoelig voor lineaire
+versnelling. Nadeel: de zero-rate bias `b` integreert tot een onbegrensde
+hoekfout `b·t`.
+
+**Hernormalisatie.** Een echte rotatie behoudt de lengte; voorwaartse Euler
+niet — die blaast hem per stap op met `√(1 + |ω·dt|²)`. Bij 100 Hz en 300 °/s
+is dat enkele procenten per seconde. Daarom wordt de vector teruggeschaald naar
+zijn lengte *vóór* de rotatie (`n0/n1`), en niet naar 1.0 g: zo blijft een
+schaalfout van de accelerometer buiten de lus.
+
+### 4.2 De accel-gate (dynamische alpha)
+
+De accelerometer mag de referentie alleen corrigeren als hij te vertrouwen is —
+dus als er géén noemenswaardige lineaire versnelling in het monster zit. Twee
+onafhankelijke schatters van `|a_lin|`, de grootste wint:
+
+```
+linVec = |a − grav|          eerste-orde gevoelig, maar leest eigen drift mee
+linMag = √(2·(|a| − 1))      rotatie-invariant, maar pas tweede-orde gevoelig
+lin    = max(linVec, linMag)
+```
+
+`linMag` volgt uit `|a| ≈ √(1 + |a_lin|²)` van §6. `linVec` is gevoelig genoeg
+voor matig remmen (waar `linMag` nog in de ruis zit), `linMag` is immuun voor
+een gedreven referentie en vuurt dus alsnog bij hard remmen. Daaruit het
+gewicht:
+
+```
+trust = clamp(1 − (lin − GATE_LO) / (GATE_HI − GATE_LO), 0, 1)
+alpha = min(1, dt/2) · trust
+```
+
+Met `GATE_LO = 0.05 g` (boven de ~0.02 g ruisvloer, onder `thresholdLight`
+0.04–0.15 g) en `GATE_HI = 0.12 g`. Bij `trust = 1` is dit exact het gedrag van
+v0.3; bij `trust = 0` staat de kantelreferentie stil op de gyro.
+
+Zonder gyro wordt `trust` hard op 1 gezet — er is dan geen tweede bron, en
+gaten in de enige referentie zouden hem voorgoed bevriezen.
+
+### 4.3 De leak: bevriezing is begrensd
+
+`linVec` leest drift als versnelling, wat zichzelf versterkt: hoe verder de
+referentie afdwaalt, hoe harder de gate dicht blijft. Dat wordt begrensd in de
+tijd. Na `cfg.freezeMs` bevroren te zijn geweest gaat de gate over een tweede
+venster van dezelfde lengte weer open:
+
+```
+leak  = clamp((frozen_ms − freezeMs) / freezeMs, 0, 1)
+trust = max(trust, leak)
+```
+
+Een restbias `b` levert na `t` seconden een hoekfout `b·t`, oftewel
+`sin(b·t)` g aan spookremkracht. Bij de standaard 8 s en een bias onder
+0.5 °/s: ~4° ≈ 0.07 g. Gemeten gedrag bij een aangehouden rem van 0.30 g
+(host-simulatie, 100 Hz):
+
+| t | brakeG (v0.3, accel-only) | brakeG (v0.4, comp) | trust |
+|---|---|---|---|
+| 1 s  | 0.198 | 0.293 | 0.00 |
+| 3 s  | 0.073 | 0.294 | 0.00 |
+| 6 s  | 0.016 | 0.294 | 0.00 |
+| 8 s  | —     | 0.294 | 0.00 |
+| 12 s | —     | 0.190 | 0.50 |
+| 16 s | —     | 0.044 | 1.00 |
+
+### 4.4 Gyro-biaskalibratie
+
+`runCalibration()` middelt 200 gyro-monsters in stilstand; de ware hoeksnelheid
+is daar exact 0, dus het gemiddelde *is* de offset. Daarnaast loopt er een
+opportunistische correctie tijdens bedrijf: als `||a| − 1| < 0.03 g` én alle
+assen onder 3 °/s liggen, staat het ding stil, en wordt `gyrOff` met een zeer
+trage EMA (`tau ≈ 20 s`) naar de gemeten waarde geschoven. Bewust alleen in
+RAM — niet naar NVS, om flash-slijtage bij elk stoplicht te vermijden.
+
+## 5. Lineaire (zwaartekrachtvrije) versnelling
 
 ```cpp
 float lx = ax - gravX;
@@ -119,7 +238,7 @@ Dit is `ax` hoogdoorlaat-gefilterd door zijn eigen laagdoorlaat-schatting
 rijrichting samenvalt en `gravX` geconvergeerd is naar de huidige stand/helling,
 isoleert dit de werkelijke kinematische versnelling.
 
-## 5. Tilt-rejectie via de "magnitude gate"
+## 6. Tilt-rejectie via de "magnitude gate"
 
 **Fysisch model:** de accelerometer meet de specifieke-krachtvector
 
@@ -196,7 +315,7 @@ zijwaartse/verticale versnellingen, is de kruisterm niet nul en krijgt de
 `confidence`-schatting een (doorgaans kleine, teken-afhankelijke)
 systematische bias.
 
-## 6. Piek-hold met per-afname reset
+## 7. Piek-hold met per-afname reset
 
 ```cpp
 if (actualF >= holdF && actualF > 0) {
@@ -230,7 +349,7 @@ naar 0.3 over 3 seconden, met `holdMs = 1000`:
 | 2.5 | ~0.47 | 0.47 | opnieuw snap + reset |
 | ... | ... | ... | trapsgewijze afname totdat actualF stabiliseert op 0.3 |
 
-## 7. Lineaire mappings (drempel → helderheid / LED-aantal)
+## 8. Lineaire mappings (drempel → helderheid / LED-aantal)
 
 ```cpp
 // brakeG (g) -> actualF (0..1), piecewise-linear, geclipt

@@ -199,6 +199,13 @@ function pushRow(kind, extra) {
   Object.assign(r, extra || {});
   rows.push(r);
   if (rows.length === 1) $('btnCsv').disabled = false;
+  // The recording grows for as long as the page is open and there is no way to
+  // see that until you try to save it. An hour with the phone IMU running is
+  // ~112k rows and ~8 MB, so the count belongs on the button that has to deal
+  // with it -- not in a surprise at the end of a ride.
+  if (rows.length % 100 === 0) {
+    $('btnCsv').textContent = `CSV opslaan (${rows.length.toLocaleString('nl')} rijen)`;
+  }
 }
 
 /* ---------- sample intake (identical for both transports) ---------- */
@@ -547,13 +554,26 @@ async function saveCsv() {
   showCsvFallback(text, name, kb, downloaded);
 }
 
+/* A textarea is the fallback that cannot fail -- right up until the recording
+   is big enough to take the tab down with it. An hour with the phone IMU on is
+   ~8 MB, and pushing that into a textarea on an iPhone is a plausible crash
+   that would lose the ride the fallback exists to rescue. Past the cap it
+   shows the head of the file and says where the whole thing is. */
+const FALLBACK_MAX = 1_500_000;
+
 function showCsvFallback(text, name, kb, downloaded) {
+  const tooBig = text.length > FALLBACK_MAX;
   $('csvCard').hidden = false;
-  $('csvName').textContent = `${name} — ${rows.length} rijen, ${kb} kB`;
-  $('csvText').value = text;
-  msg(downloaded
-    ? `Download geprobeerd. Gebeurde er niets (iOS negeert downloads), gebruik dan de tekst hieronder.`
-    : `Deze browser kan geen bestand opslaan. Kopieer de tekst hieronder.`, !downloaded);
+  $('csvName').textContent = `${name} — ${rows.length} rijen, ${kb} kB`
+    + (tooBig ? ' — te groot om hier te tonen, alleen het begin staat hieronder' : '');
+  $('csvText').value = tooBig ? text.slice(0, FALLBACK_MAX) : text;
+  $('btnCopy').disabled = tooBig;
+  msg(tooBig
+    ? `${kb} kB is te veel om te kopieren. Gebruik het deelvenster (AirDrop naar je Mac); lukt dat niet, stop dan eerder met opnemen.`
+    : downloaded
+      ? 'Download geprobeerd. Gebeurde er niets (iOS negeert downloads), gebruik dan de tekst hieronder.'
+      : 'Deze browser kan geen bestand opslaan. Kopieer de tekst hieronder.',
+    tooBig || !downloaded);
   $('csvCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 

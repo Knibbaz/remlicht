@@ -1,0 +1,924 @@
+<meta charset="utf-8">
+<title>Remlicht telemetrie</title>
+<style>
+  :root {
+    color-scheme: light;
+    --plane:        #f2f4f6;
+    --surface:      #ffffff;
+    --ink:          #10141a;
+    --ink-2:        #4d5762;
+    --muted:        #838d98;
+    --grid:         #e6eaee;
+    --axis:         #c6ced6;
+    --hairline:     rgba(16, 20, 26, 0.10);
+    --band:         rgba(208, 59, 59, 0.10);
+    --cursor:       #10141a;
+    --s1:           #2a78d6;
+    --s2:           #eb6834;
+    --s3:           #1baf7a;
+    --good:         #0ca30c;
+    --warn:         #fab219;
+    --crit:         #d03b3b;
+    --chip-good:    rgba(12, 163, 12, 0.12);
+    --chip-warn:    rgba(250, 178, 25, 0.16);
+    --chip-crit:    rgba(208, 59, 59, 0.12);
+    --focus:        #2a78d6;
+
+    --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --plane:      #0b0e12;
+      --surface:    #151a20;
+      --ink:        #f1f4f7;
+      --ink-2:      #a5afba;
+      --muted:      #79838e;
+      --grid:       #222a33;
+      --axis:       #343e49;
+      --hairline:   rgba(255, 255, 255, 0.10);
+      --band:       rgba(208, 59, 59, 0.18);
+      --cursor:     #f1f4f7;
+      --s1:         #3987e5;
+      --s2:         #d95926;
+      --s3:         #199e70;
+      --chip-good:  rgba(12, 163, 12, 0.18);
+      --chip-warn:  rgba(250, 178, 25, 0.20);
+      --chip-crit:  rgba(208, 59, 59, 0.20);
+      --focus:      #3987e5;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --plane:      #0b0e12;
+    --surface:    #151a20;
+    --ink:        #f1f4f7;
+    --ink-2:      #a5afba;
+    --muted:      #79838e;
+    --grid:       #222a33;
+    --axis:       #343e49;
+    --hairline:   rgba(255, 255, 255, 0.10);
+    --band:       rgba(208, 59, 59, 0.18);
+    --cursor:     #f1f4f7;
+    --s1:         #3987e5;
+    --s2:         #d95926;
+    --s3:         #199e70;
+    --chip-good:  rgba(12, 163, 12, 0.18);
+    --chip-warn:  rgba(250, 178, 25, 0.20);
+    --chip-crit:  rgba(208, 59, 59, 0.20);
+    --focus:      #3987e5;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--plane);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 32px 24px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  /* ---- header ---- */
+  header { display: flex; flex-direction: column; gap: 6px; }
+  h1 {
+    margin: 0;
+    font-size: 26px;
+    font-weight: 640;
+    letter-spacing: -0.015em;
+    text-wrap: balance;
+  }
+  .lede { margin: 0; color: var(--ink-2); max-width: 68ch; }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  /* ---- filter row: scopes everything below ---- */
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 14px;
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+  }
+  .controls .spacer { flex: 1 1 auto; }
+  label.sel { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); }
+  select, button {
+    font: inherit;
+    font-size: 13px;
+    color: var(--ink);
+    background: var(--surface);
+    border: 1px solid var(--axis);
+    border-radius: 7px;
+    padding: 6px 10px;
+    cursor: pointer;
+  }
+  select { font-family: var(--mono); }
+  button:hover, select:hover { border-color: var(--focus); }
+  button[aria-pressed="true"] { background: var(--chip-good); border-color: var(--good); }
+  :is(button, select, [tabindex]):focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .drop {
+    border: 1px dashed var(--axis);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 13px;
+    color: var(--ink-2);
+    font-family: var(--mono);
+  }
+  .drop.over { border-color: var(--focus); color: var(--ink); }
+  input[type="file"] { display: none; }
+  .status { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+
+  /* ---- summary ---- */
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+    gap: 1px;
+    background: var(--hairline);
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .stat { background: var(--surface); padding: 14px 16px; display: flex; flex-direction: column; gap: 2px; }
+  .stat .k { font-size: 12px; color: var(--muted); }
+  .stat .v { font-family: var(--mono); font-size: 21px; font-weight: 600; letter-spacing: -0.02em; }
+  .stat .v small { font-size: 12px; font-weight: 500; color: var(--ink-2); margin-left: 3px; }
+
+  .findings { display: flex; flex-direction: column; gap: 6px; }
+  .chip {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 10px;
+    align-items: baseline;
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 14px;
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+  }
+  .chip .tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    padding: 2px 7px;
+    border-radius: 5px;
+    white-space: nowrap;
+  }
+  .chip.fail { background: var(--chip-crit); border-color: transparent; }
+  .chip.fail .tag { color: var(--crit); }
+  .chip.warn { background: var(--chip-warn); border-color: transparent; }
+  .chip.warn .tag { color: #7a5200; }
+  :root[data-theme="dark"] .chip.warn .tag { color: var(--warn); }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .chip.warn .tag { color: var(--warn); } }
+  .chip.ok .tag { color: var(--good); }
+  .chip .detail { color: var(--ink-2); font-family: var(--mono); font-size: 12.5px; }
+
+  /* ---- channel stack ---- */
+  .stack {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .chan { display: grid; grid-template-columns: 210px 1fr; border-top: 1px solid var(--grid); }
+  .chan:first-child { border-top: 0; }
+  .chan .rail { padding: 12px 14px; border-right: 1px solid var(--grid); display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .chan .name { font-size: 13.5px; font-weight: 600; line-height: 1.3; }
+  .chan .unit { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 2px; }
+  .legend .item { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); }
+  .legend .key { width: 14px; height: 2px; border-radius: 1px; flex: none; }
+  .readout { font-family: var(--mono); font-size: 12px; color: var(--ink); font-variant-numeric: tabular-nums; min-height: 1.4em; }
+  .readout .rv { font-weight: 640; }
+  .plot { position: relative; min-width: 0; }
+  .plot svg { display: block; width: 100%; height: auto; touch-action: none; }
+  .plot:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+  text { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .tick { font-size: 10px; fill: var(--muted); }
+  /* Halo so a label stays readable where it crosses its own line or a grid. */
+  .endlbl, .reflbl { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
+  .endlbl { font-size: 10.5px; font-weight: 600; }
+  .reflbl { font-size: 10px; fill: var(--muted); }
+
+  .axisrow { display: grid; grid-template-columns: 210px 1fr; border-top: 1px solid var(--grid); }
+  .axisrow .rail { padding: 6px 14px 10px; border-right: 1px solid var(--grid); font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  /* ---- table view ---- */
+  .tablewrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--hairline); border-radius: 10px; }
+  table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--grid); }
+  th { position: sticky; top: 0; background: var(--surface); color: var(--muted); font-weight: 600; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  tbody tr:hover { background: var(--chip-good); }
+  tbody tr.braking td:first-child { box-shadow: inset 3px 0 0 var(--crit); }
+  .tablenote { padding: 10px 14px; color: var(--ink-2); font-size: 13px; }
+
+  footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--hairline); padding-top: 16px; }
+  footer code { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+  [hidden] { display: none !important; }
+
+  @media (max-width: 720px) {
+    .chan, .axisrow { grid-template-columns: 1fr; }
+    .chan .rail, .axisrow .rail { border-right: 0; border-bottom: 1px solid var(--grid); }
+    .wrap { padding: 20px 14px 48px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <span class="eyebrow">Remlicht &middot; DEV_MODE telemetrie</span>
+    <h1>Wat het lampje zag</h1>
+    <p class="lede">
+      Elk kanaal deelt dezelfde tijdas. Beweeg de muis (of gebruik de pijltjestoetsen)
+      om alle waarden op hetzelfde moment af te lezen. Rode banden zijn de momenten
+      waarop de firmware besloot dat er geremd werd.
+    </p>
+  </header>
+
+  <div class="controls">
+    <label class="sel">Opname
+      <select id="dataset"></select>
+    </label>
+    <label class="drop" id="drop" tabindex="0" role="button">
+      Sleep hier een telemetry_*.csv &middot; of klik
+    </label>
+    <input type="file" id="file" accept=".csv,text/csv">
+    <span class="status" id="status" role="status" aria-live="polite"></span>
+    <span class="spacer"></span>
+    <button id="toggleTable" aria-pressed="false">Tabelweergave</button>
+  </div>
+
+  <div class="stats" id="stats"></div>
+  <div class="findings" id="findings"></div>
+
+  <div class="stack" id="stack"></div>
+
+  <div class="tablewrap" id="tablewrap" hidden>
+    <div class="tablenote">Elke waarde uit de grafieken, ongefilterd. Rijen met een rode rand zijn samples waarin het remlicht aanstond.</div>
+    <table id="table"></table>
+  </div>
+
+  <footer>
+    Gemaakt van de CSV die <code>telemetry_monitor.py</code> schrijft. Dezelfde controles draaien
+    offline via <code>python3 telemetry_analyze.py</code>. Referentiewaarden komen uit het
+    DEV_MODE-telemetrieblok van <code>remlicht_v1.ino</code>.
+  </footer>
+</div>
+
+<script>
+/* Recordings embedded in this file: always available, no server needed. */
+const BUILTIN = __BUILTIN__;
+/* Recordings the local server offers by URL, fetched only when picked. This is
+   empty in a standalone/published copy, where fetching is not possible. */
+const MANIFEST = __MANIFEST__;
+
+/* One list backs the picker. `csv` present = ready; `url` only = fetch on pick. */
+const ENTRIES = BUILTIN.map(b => ({ name: b.name, csv: b.csv }))
+  .concat(MANIFEST.map(m => ({ name: m.name, url: m.url })));
+
+/* ---------- firmware constants (keep in sync with remlicht_v1.ino) ---------- */
+const GATE_HI = 0.12;                       // tilt-rejection gate upper bound
+const GATE_JAM = 1 + GATE_HI * GATE_HI / 2; // |a| at rest above this jams the gate shut
+const GYRO_BIAS_TOL = 3.0;                  // deg/s
+const STILL_ACCEL_SD = 0.03;                // g
+const MAX_BRAKE_RUN_S = 15.0;               // s
+
+/* ---------- CSV ---------- */
+function parseCSV(text) {
+  const rows = [];
+  let row = [], field = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else quoted = false; }
+      else field += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ',') { row.push(field); field = ''; }
+    else if (c === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+    else if (c !== '\r') field += c;
+  }
+  if (field !== '' || row.length) { row.push(field); rows.push(row); }
+  if (!rows.length) return { head: [], rows: [] };
+  const head = rows.shift().map(h => h.trim());
+  return { head, rows: rows.filter(r => r.length > 1) };
+}
+
+const NUM = ['t_mono', 'g', 'ax', 'ay', 'az', 'lx', 'wx', 'wy', 'wz', 'trust', 'frozen', 'heapk'];
+
+function load(text, name) {
+  const { head, rows } = parseCSV(text);
+  const idx = Object.fromEntries(head.map((h, i) => [h, i]));
+  const samples = [], events = [];
+  for (const r of rows) {
+    const kind = r[idx.kind];
+    if (kind !== 'sample') { events.push({ kind, t: parseFloat(r[idx.t_mono]) }); continue; }
+    const s = { kind };
+    for (const k of NUM) {
+      const v = idx[k] === undefined ? '' : r[idx[k]];
+      s[k] = (v === '' || v === undefined) ? null : parseFloat(v);
+    }
+    s.braking = r[idx.braking] === 'True';
+    s.demo = r[idx.demo] === 'True';
+    s.gyro = r[idx.gyro] === 'True';
+    if (s.ax !== null && s.ay !== null && s.az !== null)
+      s.mag = Math.sqrt(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
+    else s.mag = null;
+    samples.push(s);
+  }
+  const t0 = samples.length ? samples[0].t_mono : 0;
+  samples.forEach(s => { s.t = s.t_mono - t0; });
+  events.forEach(e => { e.t = e.t - t0; });
+  return { name, samples, events, head };
+}
+
+const col = (ss, k) => ss.map(s => s[k]).filter(v => v !== null && v !== undefined && !Number.isNaN(v));
+const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+const sd = a => { if (a.length < 2) return 0; const m = mean(a); return Math.sqrt(mean(a.map(v => (v - m) ** 2))); };
+const fmt = (v, d = 2) => v === null || v === undefined || Number.isNaN(v) ? '--' : v.toFixed(d);
+
+/* ---------- channels ---------- */
+function channels(d) {
+  const has = k => col(d.samples, k).length > 0;
+  const c = [];
+  c.push({
+    id: 'g', name: 'Remsignaal', unit: 'g', dec: 3,
+    series: [{ key: 'g', label: 'g', slot: 1 }],
+    refs: threshold(d) === null ? [] : [{ v: threshold(d), label: 'drempel (afgeleid)', dash: true }]
+  });
+  if (has('ax')) c.push({
+    id: 'accel', name: 'Ruwe versnelling', unit: 'g', dec: 2,
+    series: [{ key: 'ax', label: 'ax', slot: 1 }, { key: 'ay', label: 'ay', slot: 2 }, { key: 'az', label: 'az', slot: 3 }],
+    refs: [{ v: 0, label: '' }]
+  });
+  if (has('mag')) c.push({
+    id: 'mag', name: 'Grootte |a|', unit: 'g', dec: 3,
+    series: [{ key: 'mag', label: '|a|', slot: 1 }],
+    refs: [{ v: 1, label: '1,000 ideaal', dash: true },
+           { v: GATE_JAM, label: 'poort klapt dicht', dash: true, crit: true }]
+  });
+  if (has('lx')) c.push({
+    id: 'lx', name: 'Longitudinaal, zwaartekracht eruit', unit: 'g', dec: 2,
+    series: [{ key: 'lx', label: 'lx', slot: 1 }], refs: [{ v: 0, label: '' }]
+  });
+  if (has('wx')) c.push({
+    id: 'gyro', name: 'Draaisnelheid', unit: '°/s', dec: 1,
+    series: [{ key: 'wx', label: 'wx', slot: 1 }, { key: 'wy', label: 'wy', slot: 2 }, { key: 'wz', label: 'wz', slot: 3 }],
+    refs: [{ v: 0, label: 'stilstand', dash: true }]
+  });
+  if (has('trust')) c.push({
+    id: 'trust', name: 'Vertrouwen in accelerometer', unit: '0–1', dec: 2,
+    series: [{ key: 'trust', label: 'trust', slot: 1 }], domain: [0, 1]
+  });
+  if (has('frozen')) c.push({
+    id: 'frozen', name: 'Referentie bevroren', unit: 'ms', dec: 0,
+    series: [{ key: 'frozen', label: 'frozen', slot: 1 }]
+  });
+  if (has('heapk')) c.push({
+    id: 'heapk', name: 'Vrij geheugen', unit: 'KiB', dec: 0,
+    series: [{ key: 'heapk', label: 'heap', slot: 1 }]
+  });
+  return c;
+}
+
+/* The firmware's thresholdLight is not in the telemetry frame, so derive the
+   band it must sit in from where braking actually flips. */
+function threshold(d) {
+  const on = d.samples.filter(s => s.braking).map(s => s.g).filter(v => v !== null);
+  const off = d.samples.filter(s => !s.braking).map(s => s.g).filter(v => v !== null);
+  if (!on.length || !off.length) return null;
+  return (Math.min(...on) + Math.max(...off)) / 2;
+}
+
+/* ---------- checks (mirrors telemetry_analyze.py) ---------- */
+function checks(d) {
+  const out = [], S = d.samples;
+  if (!S.length) return [{ level: 'fail', text: 'Geen samples in dit bestand', detail: '' }];
+  if (S.some(s => s.demo))
+    return [{ level: 'fail', text: 'DEMO-modus: geen IMU gevonden, g is een synthetische golf', detail: 'niets hieronder is een meting' }];
+
+  const modern = col(S, 'lx').length && col(S, 'trust').length && col(S, 'frozen').length;
+  if (!modern) out.push({ level: 'warn', text: 'Oud CSV-schema zonder lx/trust/frozen', detail: 'stilstand-checks overgeslagen' });
+
+  const mags = col(S, 'mag');
+  const still = !!modern && mags.length > 0 && sd(mags) < STILL_ACCEL_SD;
+  const m = mean(mags);
+
+  if (m !== null) {
+    if (m > GATE_JAM)
+      out.push({ level: 'fail', text: '|a| in rust klemt de tilt-rejectie dicht',
+                 detail: fmt(m, 3) + ' g > ' + fmt(GATE_JAM, 4) + ' g → schijnbaar ' + fmt(Math.sqrt(2 * (m - 1)), 2) + ' g, GATE_HI is ' + GATE_HI });
+    else
+      out.push({ level: 'ok', text: 'Schaal van de accelerometer klopt', detail: '|a| ' + fmt(m, 3) + ' g' });
+  }
+
+  if (still) {
+    for (const ax of ['wx', 'wy', 'wz']) {
+      const v = col(S, ax); if (!v.length) continue;
+      const b = mean(v);
+      if (Math.abs(b) > GYRO_BIAS_TOL)
+        out.push({ level: 'fail', text: ax + ' leest ' + fmt(b, 1) + ' °/s terwijl je stilstaat', detail: 'gyro-bias niet weggekalibreerd' });
+    }
+    const tr = col(S, 'trust');
+    if (tr.length && mean(tr) < 0.5)
+      out.push({ level: 'fail', text: 'Filter wantrouwt de accelerometer in stilstand', detail: 'gemiddeld ' + fmt(mean(tr)) + ', verwacht ~1,00' });
+    const fz = col(S, 'frozen');
+    if (fz.length) {
+      const frac = fz.filter(v => v > 0).length / fz.length;
+      if (frac > 0.5)
+        out.push({ level: 'fail', text: 'Zwaartekrachtreferentie staat bevroren', detail: Math.round(frac * 100) + '% van de samples, tot ' + Math.round(Math.max(...fz)) + ' ms' });
+    }
+    const lx = col(S, 'lx');
+    if (lx.length) {
+      const worst = lx.reduce((a, b) => Math.abs(b) > Math.abs(a) ? b : a, 0);
+      if (Math.abs(worst) >= 0.1)
+        out.push({ level: 'fail', text: 'Spookversnelling terwijl je stilstaat', detail: 'lx tot ' + fmt(worst) + ' g, verwacht ~0,00' });
+    }
+    const on = S.filter(s => s.braking).length;
+    if (on) out.push({ level: 'fail', text: 'Remlicht gaat aan terwijl je stilstaat', detail: on + ' van ' + S.length + ' samples' });
+    else out.push({ level: 'ok', text: 'Remlicht blijft uit in stilstand', detail: S.length + ' samples' });
+  }
+
+  let longest = 0, run = 0;
+  for (let i = 0; i < S.length - 1; i++) {
+    if (S[i].braking) { run += S[i + 1].t - S[i].t; longest = Math.max(longest, run); }
+    else run = 0;
+  }
+  if (longest > MAX_BRAKE_RUN_S)
+    out.push({ level: 'fail', text: 'Remlicht staat langer aan dan enige echte remactie', detail: Math.round(longest) + ' s aaneengesloten' });
+
+  return out;
+}
+
+/* ---------- rendering ---------- */
+const SVGNS = 'http://www.w3.org/2000/svg';
+const el = (n, a) => { const e = document.createElementNS(SVGNS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+/* Ticks live left of the plot, series end-labels right of it, so the two label
+   families can never collide over the same strip of pixels. */
+const PAD = { l: 52, r: 46, t: 12, b: 10 };
+const H = 84;
+
+let DATA = null, CHANS = [], cursor = null, plotW = 600;
+
+function bandRuns(S) {
+  const runs = [];
+  let start = null;
+  for (let i = 0; i < S.length; i++) {
+    if (S[i].braking && start === null) start = S[i].t;
+    if (!S[i].braking && start !== null) { runs.push([start, S[i].t]); start = null; }
+  }
+  if (start !== null) runs.push([start, S[S.length - 1].t]);
+  return runs;
+}
+
+function niceTicks(lo, hi, n) {
+  if (lo === hi) { lo -= 0.5; hi += 0.5; }
+  const raw = (hi - lo) / n;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(x => x * mag).find(x => x >= raw) || 10 * mag;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) out.push(v);
+  return out;
+}
+
+function renderStack() {
+  const stack = document.getElementById('stack');
+  stack.textContent = '';
+  if (!DATA || !DATA.samples.length) return;
+
+  const S = DATA.samples;
+  const tMax = S[S.length - 1].t || 1;
+  const runs = bandRuns(S);
+
+  for (const ch of CHANS) {
+    const row = document.createElement('div');
+    row.className = 'chan';
+
+    const rail = document.createElement('div');
+    rail.className = 'rail';
+    const nm = document.createElement('div'); nm.className = 'name'; nm.textContent = ch.name;
+    const un = document.createElement('div'); un.className = 'unit'; un.textContent = ch.unit;
+    rail.append(nm, un);
+    if (ch.series.length > 1) {
+      const lg = document.createElement('div'); lg.className = 'legend';
+      for (const s of ch.series) {
+        const it = document.createElement('span'); it.className = 'item';
+        const k = document.createElement('span'); k.className = 'key';
+        k.style.background = 'var(--s' + s.slot + ')';
+        const t = document.createElement('span'); t.textContent = s.label;
+        it.append(k, t); lg.append(it);
+      }
+      rail.append(lg);
+    }
+    const ro = document.createElement('div'); ro.className = 'readout';
+    ro.dataset.chan = ch.id;
+    rail.append(ro);
+
+    const plot = document.createElement('div');
+    plot.className = 'plot';
+    plot.tabIndex = 0;
+    plot.setAttribute('role', 'img');
+    plot.setAttribute('aria-label', ch.name + ' over ' + fmt(tMax, 1) + ' seconden');
+    plot.append(buildSvg(ch, S, tMax, runs));
+
+    row.append(rail, plot);
+    stack.append(row);
+  }
+
+  const ar = document.createElement('div');
+  ar.className = 'axisrow';
+  const arRail = document.createElement('div');
+  arRail.className = 'rail';
+  arRail.textContent = 'tijd (s)';
+  const arPlot = document.createElement('div');
+  arPlot.className = 'plot';
+  arPlot.append(buildTimeAxis(tMax));
+  ar.append(arRail, arPlot);
+  stack.append(ar);
+}
+
+function xScale(t, tMax, w) { return PAD.l + (t / tMax) * (w - PAD.l - PAD.r); }
+
+function buildSvg(ch, S, tMax, runs) {
+  const w = plotW, h = H;
+  const svg = el('svg', { viewBox: '0 0 ' + w + ' ' + h, width: w, height: h, 'data-chan': ch.id });
+
+  let lo = Infinity, hi = -Infinity;
+  for (const s of ch.series) for (const v of col(S, s.key)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  for (const r of (ch.refs || [])) { if (r.v < lo) lo = r.v; if (r.v > hi) hi = r.v; }
+  if (ch.domain) { lo = ch.domain[0]; hi = ch.domain[1]; }
+  if (!isFinite(lo)) { lo = 0; hi = 1; }
+  if (lo === hi) { lo -= 0.5; hi += 0.5; }
+  const padv = (hi - lo) * 0.12;
+  lo -= padv; hi += padv;
+  const y = v => PAD.t + (1 - (v - lo) / (hi - lo)) * (h - PAD.t - PAD.b);
+
+  for (const [a, b] of runs) {
+    svg.append(el('rect', {
+      x: xScale(a, tMax, w), y: PAD.t - 6, width: Math.max(1, xScale(b, tMax, w) - xScale(a, tMax, w)),
+      height: h - PAD.t - PAD.b + 12, fill: 'var(--band)'
+    }));
+  }
+
+  for (const t of niceTicks(lo + padv, hi - padv, 2)) {
+    svg.append(el('line', { x1: PAD.l, x2: w - PAD.r, y1: y(t), y2: y(t), stroke: 'var(--grid)', 'stroke-width': 1 }));
+    const lb = el('text', { x: PAD.l - 8, y: y(t) + 3.5, class: 'tick', 'text-anchor': 'end' });
+    lb.textContent = t.toFixed(ch.dec);
+    svg.append(lb);
+  }
+
+  // Reference labels stagger above/below their line: |a| carries two refs only
+  // 0.007 g apart, which put on the same side would print on top of each other.
+  // They are collected here and drawn last, so no later line strikes through
+  // them and their surface halo has something to bite on.
+  const refLabels = [], placed = [];
+  for (const r of (ch.refs || [])) {
+    if (r.v < lo || r.v > hi) continue;
+    svg.append(el('line', {
+      x1: PAD.l, x2: w - PAD.r, y1: y(r.v), y2: y(r.v),
+      stroke: r.crit ? 'var(--crit)' : 'var(--axis)', 'stroke-width': r.crit ? 1.5 : 1,
+      'stroke-dasharray': r.dash ? '3 3' : 'none'
+    }));
+    if (!r.label) continue;
+    let ly = y(r.v) - 4;
+    if (placed.some(p => Math.abs(p - ly) < 11)) ly = y(r.v) + 11;
+    placed.push(ly);
+    const lb = el('text', { x: PAD.l + 4, y: ly, class: 'reflbl' });
+    if (r.crit) lb.setAttribute('fill', 'var(--crit)');
+    lb.textContent = r.label;
+    refLabels.push(lb);
+  }
+
+  const ends = [];
+  for (const s of ch.series) {
+    let dstr = '', pen = false, last = null;
+    for (const p of S) {
+      const v = p[s.key];
+      if (v === null || v === undefined || Number.isNaN(v)) { pen = false; continue; }
+      const px = xScale(p.t, tMax, w), py = y(v);
+      dstr += (pen ? 'L' : 'M') + px.toFixed(1) + ' ' + py.toFixed(1) + ' ';
+      pen = true; last = { x: px, y: py, v };
+    }
+    svg.append(el('path', {
+      d: dstr, fill: 'none', stroke: 'var(--s' + s.slot + ')',
+      'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'
+    }));
+    if (last) ends.push({ y: last.y, slot: s.slot, label: s.label });
+  }
+
+  // Series that end close together (ax at 0.00 beside ay at 0.07) would print
+  // their labels on top of each other; spread them just enough to read.
+  ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++)
+    if (ends[i].y - ends[i - 1].y < 11) ends[i].y = ends[i - 1].y + 11;
+  for (const e of ends) {
+    const lb = el('text', {
+      x: w - PAD.r + 6, y: Math.min(h - 2, Math.max(9, e.y + 3.5)),
+      class: 'endlbl', fill: 'var(--s' + e.slot + ')'
+    });
+    lb.textContent = e.label;
+    svg.append(lb);
+  }
+  for (const lb of refLabels) svg.append(lb);
+
+  const cur = el('line', {
+    x1: 0, x2: 0, y1: PAD.t - 6, y2: h - PAD.b + 6,
+    stroke: 'var(--cursor)', 'stroke-width': 1, opacity: 0, class: 'cursorline'
+  });
+  svg.append(cur);
+  for (const s of ch.series) {
+    svg.append(el('circle', {
+      r: 3.5, fill: 'var(--s' + s.slot + ')', stroke: 'var(--surface)', 'stroke-width': 2,
+      opacity: 0, class: 'cursordot', 'data-key': s.key
+    }));
+  }
+  svg._y = y; svg._tMax = tMax;
+  return svg;
+}
+
+function buildTimeAxis(tMax) {
+  const w = plotW, h = 26;
+  const svg = el('svg', { viewBox: '0 0 ' + w + ' ' + h, width: w, height: h });
+  svg.append(el('line', { x1: PAD.l, x2: w - PAD.r, y1: 1, y2: 1, stroke: 'var(--axis)', 'stroke-width': 1 }));
+  for (const t of niceTicks(0, tMax, 6)) {
+    if (t < 0 || t > tMax) continue;
+    const x = xScale(t, tMax, w);
+    svg.append(el('line', { x1: x, x2: x, y1: 1, y2: 5, stroke: 'var(--axis)', 'stroke-width': 1 }));
+    const lb = el('text', { x, y: 16, class: 'tick', 'text-anchor': 'middle' });
+    lb.textContent = t.toFixed(0);
+    svg.append(lb);
+  }
+  return svg;
+}
+
+/* ---------- cursor ---------- */
+function setCursor(i) {
+  if (!DATA || !DATA.samples.length) return;
+  cursor = i;
+  const S = DATA.samples;
+  const valid = i !== null && i >= 0 && i < S.length;
+  const s = valid ? S[i] : null;
+  const tMax = S[S.length - 1].t || 1;
+
+  document.querySelectorAll('svg[data-chan]').forEach(svg => {
+    const line = svg.querySelector('.cursorline');
+    const x = valid ? xScale(s.t, tMax, plotW) : 0;
+    line.setAttribute('opacity', valid ? 0.5 : 0);
+    line.setAttribute('x1', x); line.setAttribute('x2', x);
+    svg.querySelectorAll('.cursordot').forEach(dot => {
+      const v = valid ? s[dot.dataset.key] : null;
+      if (v === null || v === undefined || Number.isNaN(v)) { dot.setAttribute('opacity', 0); return; }
+      dot.setAttribute('opacity', 1);
+      dot.setAttribute('cx', x); dot.setAttribute('cy', svg._y(v));
+    });
+  });
+
+  document.querySelectorAll('.readout').forEach(node => {
+    node.textContent = '';
+    const ch = CHANS.find(c => c.id === node.dataset.chan);
+    if (!ch || !valid) {
+      node.textContent = ch && ch.series.length === 1 ? '—' : '';
+      return;
+    }
+    ch.series.forEach((ser, n) => {
+      if (n) node.append(document.createTextNode('  '));
+      const v = s[ser.key];
+      const strong = document.createElement('span');
+      strong.className = 'rv';
+      strong.style.color = 'var(--s' + ser.slot + ')';
+      strong.textContent = fmt(v, ch.dec);
+      node.append(strong);
+    });
+  });
+
+  const tt = document.getElementById('cursorTime');
+  if (tt) tt.textContent = valid ? fmt(s.t, 2) + ' s' + (s.braking ? '  · remt' : '') : '—';
+}
+
+function nearest(clientX, target) {
+  const rect = target.getBoundingClientRect();
+  const S = DATA.samples;
+  const tMax = S[S.length - 1].t || 1;
+  const px = (clientX - rect.left) / rect.width * plotW;
+  const t = (px - PAD.l) / (plotW - PAD.l - PAD.r) * tMax;
+  let best = 0, bd = Infinity;
+  for (let i = 0; i < S.length; i++) {
+    const d = Math.abs(S[i].t - t);
+    if (d < bd) { bd = d; best = i; }
+  }
+  return best;
+}
+
+function wireCursor() {
+  const stack = document.getElementById('stack');
+  stack.addEventListener('pointermove', e => {
+    const plot = e.target.closest('.plot');
+    if (!plot || !plot.querySelector('svg[data-chan]')) return;
+    setCursor(nearest(e.clientX, plot));
+  });
+  stack.addEventListener('pointerleave', () => setCursor(null));
+  stack.addEventListener('focusin', e => {
+    if (e.target.classList && e.target.classList.contains('plot') && cursor === null) setCursor(0);
+  });
+  stack.addEventListener('keydown', e => {
+    if (!DATA) return;
+    const n = DATA.samples.length;
+    if (e.key === 'ArrowRight') { setCursor(Math.min(n - 1, (cursor ?? -1) + 1)); e.preventDefault(); }
+    else if (e.key === 'ArrowLeft') { setCursor(Math.max(0, (cursor ?? 1) - 1)); e.preventDefault(); }
+    else if (e.key === 'Home') { setCursor(0); e.preventDefault(); }
+    else if (e.key === 'End') { setCursor(n - 1); e.preventDefault(); }
+    else if (e.key === 'Escape') setCursor(null);
+  });
+}
+
+/* ---------- summary + table ---------- */
+function renderSummary() {
+  const S = DATA.samples;
+  const box = document.getElementById('stats');
+  box.textContent = '';
+  const dur = S.length ? S[S.length - 1].t : 0;
+  const mags = col(S, 'mag');
+  const on = S.filter(s => s.braking).length;
+  const biases = ['wx', 'wy', 'wz'].map(k => mean(col(S, k))).filter(v => v !== null);
+  const worstBias = biases.length ? biases.reduce((a, b) => Math.abs(b) > Math.abs(a) ? b : a, 0) : null;
+
+  const tiles = [
+    ['Samples', String(S.length), ''],
+    ['Duur', fmt(dur, 1), 's'],
+    ['Remlicht aan', S.length ? Math.round(on / S.length * 100) + '%' : '--', ''],
+    ['|a| in rust', mags.length ? fmt(mean(mags), 3) : '--', 'g'],
+    ['Grootste gyro-bias', worstBias === null ? '--' : fmt(worstBias, 1), '°/s'],
+    ['Cursor', '—', '', 'cursorTime']
+  ];
+  for (const [k, v, u, id] of tiles) {
+    const d = document.createElement('div'); d.className = 'stat';
+    const kk = document.createElement('div'); kk.className = 'k'; kk.textContent = k;
+    const vv = document.createElement('div'); vv.className = 'v';
+    if (id) vv.id = id;
+    vv.textContent = v;
+    if (u) { const sm = document.createElement('small'); sm.textContent = u; vv.append(sm); }
+    d.append(kk, vv); box.append(d);
+  }
+
+  const f = document.getElementById('findings');
+  f.textContent = '';
+  for (const c of checks(DATA)) {
+    const chip = document.createElement('div');
+    chip.className = 'chip ' + c.level;
+    const tag = document.createElement('span'); tag.className = 'tag';
+    tag.textContent = c.level === 'fail' ? 'FOUT' : c.level === 'warn' ? 'LET OP' : 'OK';
+    const body = document.createElement('span');
+    body.append(document.createTextNode(c.text));
+    if (c.detail) {
+      const d = document.createElement('span'); d.className = 'detail';
+      d.textContent = '  ' + c.detail;
+      body.append(d);
+    }
+    chip.append(tag, body); f.append(chip);
+  }
+}
+
+function renderTable() {
+  const t = document.getElementById('table');
+  t.textContent = '';
+  const keys = ['t'].concat(CHANS.flatMap(c => c.series.map(s => s.key)));
+  const labels = ['t (s)'].concat(CHANS.flatMap(c => c.series.map(s => s.label + (c.unit ? ' (' + c.unit + ')' : ''))));
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  for (const l of labels) { const th = document.createElement('th'); th.scope = 'col'; th.textContent = l; hr.append(th); }
+  thead.append(hr); t.append(thead);
+  const tb = document.createElement('tbody');
+  for (const s of DATA.samples) {
+    const tr = document.createElement('tr');
+    if (s.braking) tr.className = 'braking';
+    keys.forEach((k, i) => {
+      const td = document.createElement('td');
+      const ch = i === 0 ? null : CHANS.find(c => c.series.some(x => x.key === k));
+      td.textContent = i === 0 ? fmt(s.t, 2) : fmt(s[k], ch ? ch.dec : 2);
+      tr.append(td);
+    });
+    tb.append(tr);
+  }
+  t.append(tb);
+}
+
+/* ---------- app ---------- */
+function show(d) {
+  DATA = d;
+  CHANS = channels(d);
+  cursor = null;
+  renderSummary();
+  renderStack();
+  renderTable();
+  setCursor(null);
+}
+
+function measure() {
+  const probe = document.querySelector('.plot');
+  if (probe && probe.clientWidth > 0) plotW = Math.max(320, probe.clientWidth);
+}
+
+function refreshPicker(sel, selected) {
+  sel.textContent = '';
+  ENTRIES.forEach((e, i) => {
+    const o = document.createElement('option');
+    o.value = String(i);
+    o.textContent = e.name;
+    sel.append(o);
+  });
+  if (selected !== undefined) sel.value = String(selected);
+}
+
+/* Pick entry i, fetching it first if the server only handed us its URL. */
+async function pick(i, sel) {
+  const e = ENTRIES[i];
+  if (!e) return;
+  const status = document.getElementById('status');
+  if (e.csv === undefined) {
+    status.textContent = 'laden…';
+    try {
+      const r = await fetch(e.url);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      e.csv = await r.text();
+    } catch (err) {
+      status.textContent = 'kon ' + e.name + ' niet laden (' + err.message + ')';
+      return;
+    }
+  }
+  status.textContent = '';
+  sel.value = String(i);
+  show(load(e.csv, e.name));
+}
+
+function boot() {
+  const sel = document.getElementById('dataset');
+  refreshPicker(sel);
+  sel.addEventListener('change', () => pick(Number(sel.value), sel));
+
+  const fileInput = document.getElementById('file');
+  const drop = document.getElementById('drop');
+  const accept = file => {
+    const r = new FileReader();
+    r.onload = () => {
+      ENTRIES.push({ name: file.name, csv: String(r.result) });
+      refreshPicker(sel, ENTRIES.length - 1);
+      show(load(String(r.result), file.name));
+    };
+    r.readAsText(file);
+  };
+  drop.addEventListener('click', () => fileInput.click());
+  drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
+  fileInput.addEventListener('change', () => { if (fileInput.files[0]) accept(fileInput.files[0]); });
+  ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+  drop.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; if (f) accept(f); });
+
+  const tbtn = document.getElementById('toggleTable');
+  tbtn.addEventListener('click', () => {
+    const w = document.getElementById('tablewrap');
+    const open = w.hasAttribute('hidden');
+    if (open) w.removeAttribute('hidden'); else w.setAttribute('hidden', '');
+    tbtn.setAttribute('aria-pressed', String(open));
+  });
+
+  wireCursor();
+  if (ENTRIES.length) {
+    pick(0, sel).then(() => requestAnimationFrame(() => { measure(); renderStack(); setCursor(null); }));
+  } else {
+    document.getElementById('status').textContent =
+      'Geen opnames gevonden. Sleep een telemetry_*.csv op deze pagina.';
+  }
+
+  let raf = 0;
+  new ResizeObserver(() => {
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(() => { const old = plotW; measure(); if (Math.abs(old - plotW) > 2) { renderStack(); setCursor(cursor); } });
+  }).observe(document.getElementById('stack'));
+}
+
+boot();
+</script>

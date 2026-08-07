@@ -74,6 +74,7 @@
   .mark.on { color: #0b0d10; }
   #mBrake.on { background: var(--brake); border-color: var(--brake); }
   #mCoast.on { background: var(--coast); border-color: var(--coast); }
+  #mCruise.on { background: var(--speed); border-color: var(--speed); }
   .row { display: flex; gap: var(--gap); flex-wrap: wrap; align-items: center; }
   button.act {
     border: 1px solid var(--line); background: #1b2027; color: var(--fg);
@@ -157,9 +158,14 @@
   </div>
 </main>
 
+<!-- Hints, niet metingen. Een duim op een knop draagt je reactietijd en jouw
+     idee van wanneer een remactie "begon" -- honderden milliseconden speling.
+     Prima om een stuk opname mee terug te vinden, niet iets om iets tegen te
+     ijken. Dat doen GPS en de telefoon-IMU. -->
 <div class="marks">
   <button class="mark" id="mBrake">REM<small>spatie · vasthouden</small></button>
   <button class="mark" id="mCoast">UITROLLEN<small>L · vasthouden</small></button>
+  <button class="mark" id="mCruise" style="grid-column:1/-1">CRUISE CONTROL<small>C · schakelt aan/uit</small></button>
 </div>
 
 <script>
@@ -466,11 +472,13 @@ function post(path, body) {
     .catch(() => {});
 }
 
+const MARK_BTN = { brake: 'mBrake', coast: 'mCoast', cruise: 'mCruise' };
+
 function mark(which, on) {
-  const btn = which === 'brake' ? $('mBrake') : $('mCoast');
+  const btn = $(MARK_BTN[which]);
   if (btn.classList.contains('on') === on) return;   // ignore key auto-repeat
   btn.classList.toggle('on', on);
-  const kind = (which === 'brake' ? 'mark_' : 'coast_') + (on ? 'on' : 'off');
+  const kind = (which === 'brake' ? 'mark_' : which + '_') + (on ? 'on' : 'off');
   pushRow(kind, {});
   post('/mark', { kind, t: now() });
   if (navigator.vibrate) navigator.vibrate(on ? 25 : 12);
@@ -483,10 +491,24 @@ for (const [id, which] of [['mBrake', 'brake'], ['mCoast', 'coast']]) {
   b.addEventListener('pointercancel', () => mark(which, false));
 }
 
+// Cruise control toggles rather than being held: it is a state the car stays
+// in for minutes, not an action lasting a second, and holding a button for the
+// length of a motorway stretch is not a thing anyone will do. It marks the
+// stretches where the throttle is not yours -- which is where a steady speed
+// with no input makes a clean baseline, and where a brake means the system
+// disengaged rather than that you braked.
+$('mCruise').addEventListener('click', () => {
+  mark('cruise', !$('mCruise').classList.contains('on'));
+});
+
 addEventListener('keydown', e => {
   if (e.repeat) return;                      // auto-repeat is not a new press
   if (e.code === 'Space') { e.preventDefault(); mark('brake', true); }
   else if (e.key === 'l' || e.key === 'L') { e.preventDefault(); mark('coast', true); }
+  else if (e.key === 'c' || e.key === 'C') {
+    e.preventDefault();
+    mark('cruise', !$('mCruise').classList.contains('on'));
+  }
 });
 addEventListener('keyup', e => {
   if (e.code === 'Space') { e.preventDefault(); mark('brake', false); }

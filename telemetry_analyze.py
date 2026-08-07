@@ -106,6 +106,10 @@ AXIS_LAG_STEP = 0.1
 SPARK = "▁▂▃▄▅▆▇█"
 
 
+def _bool(v):
+    return str(v).strip().lower() == "true"
+
+
 def load(path):
     rows = list(csv.DictReader(open(path)))
     samples = []
@@ -116,9 +120,12 @@ def load(path):
         for k in NUMERIC:
             v = r.get(k, "")
             out[k] = float(v) if v not in ("", None) else None
-        out["braking"] = r.get("braking") == "True"
-        out["demo"] = r.get("demo") == "True"
-        out["gyro"] = r.get("gyro") == "True"
+        # telemetry_monitor.py writes Python's "True"/"False", the browser page
+        # writes JavaScript's "true"/"false". Both are the same recording, so
+        # fold the case rather than trusting whichever tool wrote the file.
+        out["braking"] = _bool(r.get("braking"))
+        out["demo"] = _bool(r.get("demo"))
+        out["gyro"] = _bool(r.get("gyro"))
         samples.append(out)
     events = [r for r in rows if r.get("kind") != "sample"]
     return samples, events
@@ -259,119 +266,275 @@ def interp(series, t):
     return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
 
 
-def travel_axis(samples, events, rep):
-    """Check the learned travel axis against GPS, the one independent sensor.
+# ---------------------------------------------------------------------------
+# Three sensors, one ride
+#
+# A recording now carries three streams that measure overlapping things at
+# different rates, in different frames, with different lag:
+#
+#   esp32   the unit under test. ~8-10 Hz. Its own frame, orientation unknown.
+#   phone   iOS CoreMotion, gravity already removed. ~20 Hz. Its own frame,
+#           orientation unknown, and only meaningful if it is strapped down.
+#   gps     1 Hz, ~0.5 s late, and the only stream that is not an
+#           accelerometer. Speed is what makes it the reference.
+#
+# Everything below reduces all three to ONE comparable quantity -- longitudinal
+# acceleration in g, positive forwards -- and then compares them. The reduction
+# is what makes the comparison honest: raw ax from two devices bolted on at
+# different angles cannot be compared at all, and lining up the axes first is
+# the whole job.
+# ---------------------------------------------------------------------------
 
-    Everything else in a recording descends from the same accelerometer, so no
-    internal check can catch a travel axis that points the wrong way: lx, g and
-    trust all agree with each other by construction. GPS speed does not, and
-    the angle between the axis the firmware is using and the axis GPS says it
-    should be using is the whole point of recording GPS at all.
+def phone_rows(events):
+    """Phone motion samples, converted to g and named like the ESP32's.
+
+    Same keys as a firmware sample deliberately: every routine below then takes
+    either stream without caring which it got.
     """
-    fixes = gps_series(events)
-    if len(fixes) < 5:
-        return
-    accel = gps_accel(fixes)
-    if len(accel) < 3:
-        return
+    out = []
+    for r in events:
+        if r.get("kind") != "phone":
+            continue
+        try:
+            out.append({"t_mono": float(r["t_mono"]),
+                        "ax": float(r["pax"]) / G0,
+                        "ay": float(r["pay"]) / G0,
+                        "az": float(r["paz"]) / G0})
+        except (TypeError, ValueError, KeyError):
+            continue
+    return out
 
-    print("\nTravel axis (GPS cross-check)")
-    span = fixes[-1][0] - fixes[0][0]
-    vmax = max(v for _, v in fixes)
-    print(f"  {len(fixes)} GPS fixes over {span:.0f}s, top speed {vmax * 3.6:.1f} km/h")
 
-    # Straight-line samples only: the fit assumes the module holds one attitude
-    # relative to gravity, which a lean through a corner breaks.
-    straight = [s for s in samples
-                if s.get("wx") is not None
-                and max(abs(s["wx"]), abs(s["wy"]), abs(s["wz"])) < AXIS_YAW_MAX
-                and s.get("ax") is not None]
+def project(rows, axis):
+    """Longitudinal acceleration series, in g, with its mean removed.
 
-    # The device's own axis, recovered exactly: lx IS the projection the
-    # firmware computed, so fitting the accel against it reads back the vector
-    # that produced it -- no guessing about what the device thinks.
-    dev_rows = [((s["ax"], s["ay"], s["az"]), s["lx"])
-                for s in straight if s.get("lx") is not None]
-    # What fitting lx against the accel actually recovers, which is not the
-    # firmware's axis. On a straight line all linear acceleration lies along
-    # ONE direction, so the data has rank 1 there and cannot separate "the axis
-    # is 40 degrees off" from "the axis is right but every reading is 77% of
-    # true" -- they produce identical lx. The direction that comes out is
-    # therefore the direction of travel, not the firmware's axis.
-    #
-    # The LENGTH is the useful half. With lx = a_lon * (fwd_true . fwd_dev),
-    # the fitted vector comes out as cos(error) * fwd_true, so its norm is
-    # |cos(error)| directly: the fraction of real braking the firmware sees.
-    # That needs no GPS at all -- GPS is what supplies the true direction to
-    # write back, and the sign that tells a reversed axis from a correct one.
-    dev = fit_axis(dev_rows)
-    gain = None
-    if dev:
-        f, gain, r2 = dev
-        print(f"  firmware meet     : {gain * 100:.0f}% van de echte versnelling  (R2 {r2:.3f})")
-    elif dev_rows:
-        lxs = [y for _, y in dev_rows]
-        if max(lxs) - min(lxs) < 0.02:
-            gain = 0.0
-            print("  firmware meet     : niets -- lx staat de hele rit vlak")
+    The mean has to go: the ESP32 reports specific force, so its projection
+    carries whatever constant slice of gravity the axis picks up, while the
+    phone's is already gravity-free. Comparing them without centring measures
+    the mounting angle, not the driving.
+    """
+    s = [(r["t_mono"], sum(r[c] * a for c, a in zip(("ax", "ay", "az"), axis)))
+         for r in rows if all(r.get(c) is not None for c in ("ax", "ay", "az"))]
+    if not s:
+        return s
+    m = sum(v for _, v in s) / len(s)
+    return [(t, v - m) for t, v in s]
 
-    # GPS lag is real and variable -- the fix describes where you were, not
-    # where you are. Scanning for it costs nothing and leaving it uncorrected
-    # would smear every brake event across the fit.
+
+def fit_vs_gps(rows, accel):
+    """Best travel axis for `rows` against GPS dv/dt, scanning for the lag.
+
+    Returns (axis, gain, r2, lag, n) or None. `gain` is the fitted vector's
+    length before normalising; against GPS it is dominated by the attenuation
+    of differentiating a 1 Hz signal, NOT by anything about the device, so it
+    is reported but never used as a verdict. The gain that means something is
+    the one from fitting a device's own output -- see axis_gain.
+    """
     best = None
-    for i in range(int(-AXIS_LAG_RANGE / AXIS_LAG_STEP), int(AXIS_LAG_RANGE / AXIS_LAG_STEP) + 1):
+    steps = int(AXIS_LAG_RANGE / AXIS_LAG_STEP)
+    for i in range(-steps, steps + 1):
         lag = i * AXIS_LAG_STEP
-        rows = []
-        for s in straight:
-            y = interp(accel, s["t_mono"] + lag)
-            if y is not None:
-                rows.append(((s["ax"], s["ay"], s["az"]), y))
-        fit = fit_axis(rows)
-        if fit and (best is None or fit[2] > best[1][2]):
-            best = (lag, fit, len(rows))
+        pairs = []
+        for r in rows:
+            y = interp(accel, r["t_mono"] + lag)
+            if y is not None and all(r.get(c) is not None for c in ("ax", "ay", "az")):
+                pairs.append(((r["ax"], r["ay"], r["az"]), y))
+        fit = fit_axis(pairs)
+        if fit and (best is None or fit[2] > best[2]):
+            best = (fit[0], fit[1], fit[2], lag, len(pairs))
+    return best
 
-    if best is None:
-        rep.warn("not enough overlapping GPS and IMU data to fit a travel axis")
+
+def correlate(a, b, lo=-1.0, hi=1.0, step=0.02):
+    """Pearson r between two (t, v) series, scanning `b`'s shift for the peak.
+
+    Directly between two high-rate streams this pins the offset far tighter
+    than routing both through 1 Hz GPS ever could: the GPS route inherits half
+    a second of the fix's own lag on each side.
+    """
+    best = (None, 0.0, 0)
+    n_steps = int(round((hi - lo) / step))
+    for i in range(n_steps + 1):
+        lag = lo + i * step
+        xs, ys = [], []
+        for t, v in a:
+            w = interp(b, t + lag)
+            if w is not None:
+                xs.append(v)
+                ys.append(w)
+        if len(xs) < 50:
+            continue
+        mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+        sxy = sum((p - mx) * (q - my) for p, q in zip(xs, ys))
+        sxx = sum((p - mx) ** 2 for p in xs)
+        syy = sum((q - my) ** 2 for q in ys)
+        if sxx <= 0 or syy <= 0:
+            continue
+        r = sxy / math.sqrt(sxx * syy)
+        if best[0] is None or r > best[0]:
+            best = (r, lag, len(xs))
+    return best
+
+
+def sources(samples, events):
+    """What each stream is, before anything is compared. Read this first."""
+    print("\nSources")
+    streams = [("esp32", [{"t_mono": s["t_mono"]} for s in samples]),
+               ("phone", phone_rows(events)),
+               ("gps", [{"t_mono": t} for t, _ in gps_series(events)])]
+    for name, rows in streams:
+        if not rows:
+            print(f"  {name:6s} -- niet aanwezig")
+            continue
+        ts = sorted(r["t_mono"] for r in rows)
+        span = ts[-1] - ts[0]
+        gaps = sorted(b - a for a, b in zip(ts, ts[1:]) if b > a)
+        hz = 1.0 / gaps[len(gaps) // 2] if gaps else 0.0
+        worst = gaps[-1] if gaps else 0.0
+        note = f"  grootste gat {worst:.1f}s" if worst > 2.0 else ""
+        print(f"  {name:6s} {len(rows):5d} rijen  {span:6.1f}s  {hz:5.1f} Hz{note}")
+
+
+def marks(events):
+    """Ground-truth hints, and nothing more than hints.
+
+    Deliberately kept out of every fit above. A thumb on a button carries the
+    driver's reaction time and their idea of when a brake "started", which is
+    worth a few hundred milliseconds of slop -- fine for reading a chart, not
+    fine as the reference something gets calibrated against. GPS and the phone
+    are measurements; these are annotations that say what you meant to be
+    doing, so that a stretch of the recording can be found again.
+    """
+    want = {"mark_on": "remmen", "mark_off": "rem los",
+            "coast_on": "uitrollen", "coast_off": "uitrollen klaar",
+            "cruise_on": "cruise control aan", "cruise_off": "cruise control uit"}
+    found = [(float(e["t_mono"]), want[e["kind"]])
+             for e in events if e.get("kind") in want and e.get("t_mono")]
+    if not found:
         return
-    lag, (f, norm, r2), n = best
+    found.sort()
+    print(f"\nHints ({len(found)} markeringen -- niet gebruikt in enige fit)")
+    for t, label in found[:20]:
+        print(f"  t={t:8.1f}s  {label}")
+    if len(found) > 20:
+        print(f"  ... en {len(found) - 20} meer")
 
-    ys = [y for y in (interp(accel, s["t_mono"] + lag) for s in straight) if y is not None]
-    spread = (max(ys) - min(ys)) if ys else 0.0
 
-    print(f"  GPS zegt          : [{f[0]:+.2f}, {f[1]:+.2f}, {f[2]:+.2f}]  "
-          f"(R2 {r2:.3f}, lag {lag:+.1f}s, {n} samples)")
+def cross_check(samples, events, rep):
+    """Line the three streams up and see whether they tell the same story.
 
+    Order matters here. GPS establishes which way the vehicle actually went, in
+    each device's own frame, because it is the only stream that knows. Only
+    then can the ESP32 and the phone be compared to each other, and only then
+    does the firmware's own axis have something to be wrong about.
+    """
+    accel = gps_accel(gps_series(events))
+    ph = phone_rows(events)
+    if len(accel) < 3:
+        if ph:
+            rep.warn("phone data but no GPS", "without speed there is nothing to orient either device against")
+        return
+
+    print("\nCross-check")
+    spread = max(a for _, a in accel) - min(a for _, a in accel)
+    print(f"  GPS dv/dt spant {spread:.2f} g over {len(accel)} punten")
     if spread < AXIS_MIN_SPREAD:
         rep.warn("GPS shows almost no acceleration in this ride",
-                 f"dv/dt spans only {spread:.03f} g -- brake and accelerate harder")
+                 f"only {spread:.02f} g -- brake and accelerate harder")
         return
-    if r2 < 0.3:
-        rep.warn("GPS and accelerometer barely agree", f"R2 {r2:.2f}; treat the axis below as a guess")
 
-    if gain is None:
-        rep.warn("could not measure how much of the acceleration the firmware sees")
+    straight = [s for s in samples
+                if s.get("wx") is None
+                or max(abs(s["wx"]), abs(s["wy"]), abs(s["wz"])) < AXIS_YAW_MAX]
+    esp_fit = fit_vs_gps(straight, accel)
+    ph_fit = fit_vs_gps(ph, accel) if ph else None
+
+    for name, fit in (("esp32", esp_fit), ("phone", ph_fit)):
+        if not fit:
+            continue
+        ax, gain, r2, lag, n = fit
+        print(f"  {name:6s} rijrichting [{ax[0]:+.2f},{ax[1]:+.2f},{ax[2]:+.2f}]"
+              f"  R2 {r2:.2f}  lag t.o.v. GPS {lag:+.1f}s  ({n} punten)")
+        if r2 < 0.3:
+            rep.warn(f"{name} barely agrees with GPS",
+                     f"R2 {r2:.2f} -- treat its axis as a guess")
+
+    # Device against device, which needs no GPS and is therefore far sharper.
+    if esp_fit and ph_fit:
+        a = project(straight, esp_fit[0])
+        b = project(ph, ph_fit[0])
+        r, lag, n = correlate(a, b)
+        if r is not None:
+            print(f"  esp32 <-> phone: r {r:.2f} bij {lag:+.2f}s  ({n} paren)")
+            if abs(lag) > 0.25:
+                rep.warn("esp32 and phone are not aligned in time",
+                         f"{lag * 1000:+.0f} ms -- events line up only after shifting")
+            elif r > 0.6:
+                rep.ok("esp32 and phone see the same accelerations",
+                       f"r {r:.2f} at {lag * 1000:+.0f} ms")
+            if r < 0.4:
+                rep.warn("esp32 and phone disagree",
+                         f"r {r:.2f} -- is the phone actually strapped to the vehicle?")
+
+    if not esp_fit:
+        return
+
+    # The verdict: what the FIRMWARE is doing with its own axis. Fitting the
+    # accel against lx recovers cos(error) as the vector's length (rank-1 data
+    # cannot give the axis itself -- see fit_axis), and its direction against
+    # the GPS axis gives the sign that a length cannot carry.
+    dev = fit_axis([((s["ax"], s["ay"], s["az"]), s["lx"]) for s in straight
+                    if s.get("lx") is not None and s.get("ax") is not None])
+    axis = esp_fit[0]
+    if not dev:
+        rep.fail("firmware measures none of the acceleration GPS can see",
+                 "lx flat -- its travel axis is perpendicular to travel")
     else:
+        f, gain, r2 = dev
         angle = math.degrees(math.acos(max(0.0, min(1.0, abs(gain)))))
-        # Sign, which the norm cannot carry: if the fitted lx direction opposes
-        # the direction GPS says the bike is going, the axis is not merely off
-        # by some angle, it is pointing backwards -- and then every brake is
-        # read as acceleration and every sprint as a brake.
-        reversed_axis = bool(dev) and sum(a * b for a, b in zip(dev[0], f)) < 0
-
-        if reversed_axis:
+        backwards = sum(p * q for p, q in zip(f, axis)) < 0
+        print(f"  firmware meet {gain * 100:.0f}% van de langsversnelling, "
+              f"{'ACHTERSTEVOREN' if backwards else 'goed om'}")
+        if backwards:
             rep.fail("travel axis points BACKWARDS",
-                     "braking and accelerating are swapped")
-        elif gain < 0.05:
-            rep.fail("firmware measures none of the acceleration GPS can see",
-                     f"lx flat while GPS spans {spread:.2f} g -- axis is perpendicular to travel")
+                     f"{angle:.0f} graden off -- braking is read as accelerating")
         elif angle < 15:
-            rep.ok("travel axis agrees with GPS",
-                   f"{angle:.0f} graden off, {gain * 100:.0f}% of real braking measured")
+            rep.ok("travel axis agrees with GPS", f"{angle:.0f} graden off")
         else:
             rep.fail("travel axis is off",
-                     f"{angle:.0f} graden off -- braking reads as {gain * 100:.0f}% of its true size")
-    print(f"  Zet hem goed met  : FWD {f[0]:.3f},{f[1]:.3f},{f[2]:.3f}")
+                     f"{angle:.0f} graden -- braking reads as {gain * 100:.0f}% of its size")
 
+    print(f"  Zet hem goed met  : FWD {axis[0]:.3f},{axis[1]:.3f},{axis[2]:.3f}")
+
+    # The cheapest possible check that the light fires on the right event, and
+    # the one that needs no axis maths to believe: what was the vehicle doing,
+    # according to a sensor that is not the one being tested, at each moment
+    # the brake light came on?
+    lag = esp_fit[3]
+    ons = [float(e["t_mono"]) for e in events
+           if e.get("kind") == "edge_on" and e.get("t_mono")]
+    if ons:
+        braked = accelerated = 0
+        for t in ons:
+            a = interp(accel, t + lag)
+            if a is None:
+                continue
+            if a < -0.03:
+                braked += 1
+            elif a > 0.03:
+                accelerated += 1
+        judged = braked + accelerated
+        if judged:
+            print(f"  Remlicht ging {len(ons)}x aan: GPS zegt {braked}x remmen, "
+                  f"{accelerated}x optrekken")
+            if accelerated > braked:
+                rep.fail("brake light fires while ACCELERATING",
+                         f"{accelerated} of {judged} activations")
+            elif accelerated:
+                rep.warn("some activations happened while accelerating",
+                         f"{accelerated} of {judged}")
+            else:
+                rep.ok("every activation happened while braking", f"{braked} of {judged}")
 
 def spark(values, width=60):
     """One-line sparkline; returns '' for an empty or flat-empty series."""
@@ -419,6 +582,7 @@ def analyse(path):
     rate = (len(samples) - 1) / span if span > 0 else 0.0
     print(f"{len(samples)} samples over {span:.1f}s ({rate:.1f} Hz), "
           f"{len(events)} events")
+    sources(samples, events)
 
     # --- recording validity -------------------------------------------------
     print("\nRecording")
@@ -486,9 +650,18 @@ def analyse(path):
         # the normalisation is in place: a firmware without it cannot hold
         # trust near 1 while carrying this much scale error, since the very
         # same number is what forces trust to zero.
+        #
+        # And it is a claim about |a| AT REST, so it can only be made about a
+        # recording taken at rest. On a drive, mean |a| is the average over
+        # real accelerations and mean trust is legitimately low -- braking is
+        # exactly when the gate is supposed to shut. Judging a ride by this
+        # produced a confident FAIL on a recording whose only actual fault lay
+        # somewhere else entirely.
         jam = 1.0 + GATE_HI ** 2 / 2
         trust_ok = has(samples, "trust") and st.mean(col(samples, "trust")) > TRUST_MIN
-        if m > jam and not trust_ok:
+        if not still:
+            pass
+        elif m > jam and not trust_ok:
             rep.fail("|accel| at rest jams the tilt-rejection gate shut",
                      f"{m:.3f} g > {jam:.4f} g, phantom "
                      f"{(2 * (m - 1)) ** 0.5:.2f} g vs GATE_HI {GATE_HI}")
@@ -591,18 +764,11 @@ def analyse(path):
         rep.fail("brake light stays on far longer than any real brake",
                  f"{longest:.0f}s continuously")
 
-    # Ground-truth marks, from the terminal or the phone's hold-to-mark buttons.
-    marks = [e for e in events if e.get("kind", "").startswith("mark_")]
-    coast = [e for e in events if e.get("kind", "").startswith("coast_")]
-    if marks:
-        print(f"\n{len(marks)} ground-truth marks -- see telemetry_monitor.py "
-              "for the live latency report")
-    if coast:
-        print(f"{len(coast)} coasting marks")
-
-    # The only check here that does not descend from the accelerometer under
-    # test. Runs last because it is the one worth reading first.
-    travel_axis(samples, events, rep)
+    # Everything above judges the ESP32 against itself. Everything below brings
+    # in the streams that can contradict it, which is why it runs last and is
+    # the part worth reading first.
+    cross_check(samples, events, rep)
+    marks(events)
 
     print()
     return rep

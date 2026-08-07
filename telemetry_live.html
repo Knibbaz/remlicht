@@ -115,9 +115,25 @@
     <div class="row">
       <button class="act" id="btnBle">Verbind met ESP32</button>
       <button class="act" id="btnGps">GPS aanzetten</button>
+      <button class="act" id="btnImu">Telefoon-IMU aanzetten</button>
       <button class="act" id="btnCsv" disabled>CSV opslaan</button>
     </div>
     <div class="msg" id="msg" style="margin-top:8px"></div>
+  </div>
+
+  <!-- Last-resort route off the phone, for a browser that can neither share
+       nor download. Selecting text always works. -->
+  <div class="card" id="csvCard" hidden>
+    <h2>CSV</h2>
+    <div class="msg" id="csvName" style="margin-bottom:8px"></div>
+    <div class="row">
+      <button class="act" id="btnCopy">Kopieer naar klembord</button>
+      <button class="act" id="btnCsvHide">Verberg</button>
+    </div>
+    <textarea id="csvText" readonly spellcheck="false" wrap="off"
+              style="width:100%;height:140px;margin-top:8px;background:#0b0d10;color:var(--dim);
+                     border:1px solid var(--line);border-radius:9px;padding:8px;
+                     font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace"></textarea>
   </div>
 
   <div class="card" id="cmdCard" hidden>
@@ -164,7 +180,8 @@ const msg = (t, bad) => { const m = $('msg'); m.textContent = t; m.className = '
 const CSV_FIELDS = ['t_mono', 't_wall', 'kind', 'g', 'braking', 'demo',
                     'ax', 'ay', 'az', 'lx', 'wx', 'wy', 'wz',
                     'gyro', 'trust', 'frozen', 'heapk', 'raw',
-                    'speed', 'lat', 'lon', 'gacc'];
+                    'speed', 'lat', 'lon', 'gacc',
+                    'pax', 'pay', 'paz', 'pgx', 'pgy', 'pgz', 'phead'];
 const SAMPLE_FIELDS = ['g', 'braking', 'demo', 'ax', 'ay', 'az', 'lx',
                        'wx', 'wy', 'wz', 'gyro', 'trust', 'frozen', 'heapk'];
 
@@ -336,6 +353,102 @@ function startGps() {
   msg('GPS actief. Snelheid komt uit Doppler, ~1 Hz met een halve seconde vertraging.');
 }
 
+/* ---------- the phone's own IMU ----------
+
+   What this adds that GPS cannot. GPS speed is the only truly independent
+   measurement here, but it arrives at 1 Hz with half a second of lag, so it
+   can confirm the SIZE of a brake and nothing about its TIMING. The phone's
+   accelerometer runs at ~60 Hz and measures the same physical quantity the
+   ESP32 does, which is what makes it the reference for the 100 ms questions:
+   did the light come on when the brake was applied, and does the ESP32's
+   longitudinal axis point where the phone's does.
+
+   What it is NOT. It is another accelerometer, so it shares the class of
+   errors an accelerometer has -- it cannot tell gravity from acceleration on
+   its own either. iOS does far better than this firmware at that (CoreMotion
+   fuses gyro, accel and magnetometer to give a gravity-removed `acceleration`
+   the ESP32 has no equivalent for), but it is a better reference, not an
+   independent one. GPS stays the ground truth for absolute speed.
+
+   And it only means anything about the BIKE if the phone is strapped to the
+   bike. In a pocket it measures your leg.
+
+   iOS gates all of this behind an explicit permission request that must come
+   from a user gesture and a secure context -- hence the button. */
+
+let motionOn = false, lastPhoneLog = 0, phoneHeading = null;
+const PHONE_LOG_HZ = 20;   // the sensor runs at ~60; logging all of it triples
+                           // the CSV for detail no brake event carries
+
+function onMotion(ev) {
+  const t = now();
+  if (t - lastPhoneLog < 1 / PHONE_LOG_HZ) return;
+  lastPhoneLog = t;
+
+  // `acceleration` is gravity-removed and is the one worth having; some
+  // browsers only fill accelerationIncludingGravity, so fall back to it rather
+  // than logging nothing. Which one it was is recoverable from the magnitude:
+  // the fallback sits at ~9.8 m/s^2 at rest, the real one at ~0.
+  const a = (ev.acceleration && ev.acceleration.x !== null)
+    ? ev.acceleration : ev.accelerationIncludingGravity;
+  const r = ev.rotationRate || {};
+  if (!a) return;
+
+  const f3 = v => (v === null || v === undefined || isNaN(v)) ? '' : Number(v).toFixed(3);
+  const f1 = v => (v === null || v === undefined || isNaN(v)) ? '' : Number(v).toFixed(1);
+  pushRow('phone', {
+    pax: f3(a.x), pay: f3(a.y), paz: f3(a.z),
+    pgx: f1(r.alpha), pgy: f1(r.beta), pgz: f1(r.gamma),
+    phead: phoneHeading === null ? '' : f1(phoneHeading),
+  });
+}
+
+function onOrientation(ev) {
+  // iOS exposes a true-north heading here that the standard alpha does not
+  // give; it is what distinguishes a corner from a straight line without
+  // integrating anything.
+  if (typeof ev.webkitCompassHeading === 'number' && !isNaN(ev.webkitCompassHeading))
+    phoneHeading = ev.webkitCompassHeading;
+  else if (ev.absolute && typeof ev.alpha === 'number')
+    phoneHeading = (360 - ev.alpha) % 360;
+}
+
+async function startImu() {
+  if (motionOn) {
+    removeEventListener('devicemotion', onMotion);
+    removeEventListener('deviceorientation', onOrientation);
+    motionOn = false;
+    $('btnImu').textContent = 'Telefoon-IMU aanzetten';
+    msg('Telefoon-IMU uit.');
+    return;
+  }
+  if (typeof DeviceMotionEvent === 'undefined') {
+    msg('Deze browser heeft geen bewegingssensoren.', true);
+    return;
+  }
+  if (!window.isSecureContext) {
+    msg('Bewegingssensoren vereisen https, net als GPS.', true);
+    return;
+  }
+  try {
+    // iOS 13+ only. Elsewhere the events just work and there is nothing to ask.
+    for (const E of [DeviceMotionEvent, window.DeviceOrientationEvent]) {
+      if (E && typeof E.requestPermission === 'function') {
+        const res = await E.requestPermission();
+        if (res !== 'granted') { msg('Toegang tot de bewegingssensoren geweigerd.', true); return; }
+      }
+    }
+  } catch (e) {
+    msg('Bewegingssensoren: ' + e.message, true);
+    return;
+  }
+  addEventListener('devicemotion', onMotion);
+  addEventListener('deviceorientation', onOrientation);
+  motionOn = true;
+  $('btnImu').textContent = 'Telefoon-IMU uitzetten';
+  msg(`Telefoon-IMU actief op ${PHONE_LOG_HZ} Hz. Alleen zinvol als de telefoon vastzit aan de fiets.`);
+}
+
 /* ---------- marks: press-and-hold, which is why this is not a terminal ---------- */
 
 function post(path, body) {
@@ -375,20 +488,73 @@ addEventListener('keyup', e => {
 
 /* ---------- CSV ---------- */
 
-function saveCsv() {
+function csvText() {
   const esc = v => {
     const s = v === undefined || v === null ? '' : String(v);
     return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
   const lines = [CSV_FIELDS.join(',')];
   for (const r of rows) lines.push(CSV_FIELDS.map(k => esc(r[k])).join(','));
+  return lines.join('\n') + '\n';
+}
+
+/* Getting a file OFF an iPhone is the part that does not work the obvious way.
+   An <a download> is what every example uses and what this page used at first,
+   but iOS ignores the download attribute outright: the click does nothing at
+   all, with no error to notice. So the share sheet comes first -- that is the
+   one route on iOS that lands the file somewhere reachable, and "AirDrop to
+   the Mac" is exactly the trip this recording needs to make anyway.
+
+   Three routes, because each can be missing: WKWebView does not always expose
+   navigator.share, and a browser with no share and no working download would
+   otherwise leave the ride trapped on the phone. The last one is plain text on
+   screen, which cannot fail. */
+async function saveCsv() {
+  const text = csvText();
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
-  const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `telemetry_${stamp}.csv`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  const name = `telemetry_${stamp}.csv`;
+  const kb = Math.max(1, Math.round(text.length / 1024));
+
+  try {
+    const file = new File([text], name, { type: 'text/csv' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: name });
+      msg(`${name} gedeeld (${kb} kB, ${rows.length} rijen). AirDrop naar je Mac zet hem in telemetry/.`);
+      return;
+    }
+  } catch (e) {
+    // A cancelled share sheet is the user changing their mind, not a failure
+    // to fall back from -- dropping through would dump a wall of CSV they did
+    // not ask for.
+    if (e && e.name === 'AbortError') { msg('Delen geannuleerd.'); return; }
+  }
+
+  let downloaded = false;
+  try {
+    const blob = new Blob([text], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    // Only meaningful where the attribute is honoured at all; on iOS this is
+    // true and the click still did nothing, hence the fallback below.
+    downloaded = 'download' in HTMLAnchorElement.prototype;
+  } catch (e) { /* fall through to the text */ }
+
+  showCsvFallback(text, name, kb, downloaded);
+}
+
+function showCsvFallback(text, name, kb, downloaded) {
+  $('csvCard').hidden = false;
+  $('csvName').textContent = `${name} — ${rows.length} rijen, ${kb} kB`;
+  $('csvText').value = text;
+  msg(downloaded
+    ? `Download geprobeerd. Gebeurde er niets (iOS negeert downloads), gebruik dan de tekst hieronder.`
+    : `Deze browser kan geen bestand opslaan. Kopieer de tekst hieronder.`, !downloaded);
+  $('csvCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 /* ---------- chart ---------- */
@@ -456,7 +622,22 @@ function draw() {
 
 $('btnBle').addEventListener('click', connectBle);
 $('btnGps').addEventListener('click', startGps);
+$('btnImu').addEventListener('click', startImu);
 $('btnCsv').addEventListener('click', saveCsv);
+$('btnCsvHide').addEventListener('click', () => { $('csvCard').hidden = true; });
+$('btnCopy').addEventListener('click', async () => {
+  const ta = $('csvText');
+  try {
+    await navigator.clipboard.writeText(ta.value);
+    msg('CSV gekopieerd. Plak hem in een mail of notitie naar jezelf.');
+  } catch (e) {
+    // Clipboard access is refused in plenty of webviews; selecting the text
+    // is the thing that has no permission to refuse.
+    ta.focus();
+    ta.setSelectionRange(0, ta.value.length);
+    msg('Klembord geweigerd -- de tekst staat geselecteerd, kopieer hem met de hand.', true);
+  }
+});
 
 async function sendCmd(text) {
   if (!transport || transport.kind !== 'ble') {

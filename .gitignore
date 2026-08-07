@@ -1,3 +1,17 @@
 build/
 *.bin
+*.csv
+# The analyser's generated page embeds the recordings VERBATIM -- ~460 KB of
+# raw CSV inside the HTML. Ignoring *.csv above does not cover that: the
+# generated file copies the same rows past the rule. Harmless while recordings
+# hold only accelerometer data, not once they carry the GPS lat/lon that
+# telemetry_live.html now records, which in this repo would be published.
+# Regenerate it with telemetry_analyze.py --html whenever it is needed.
+telemetry/view.html
+telemetry_view.html
 .DS_Store
+__pycache__/
+# Self-signed TLS material for the live view. Machine-specific (the cert names
+# this Mac's addresses) and contains a private key, so it never belongs in git;
+# telemetry_server.py regenerates it on demand.
+telemetry/.tls/

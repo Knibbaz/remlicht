@@ -1437,6 +1437,55 @@ class CmdCallback : public NimBLECharacteristicCallbacks {
       NimBLEDevice::deleteAllBonds();
       Serial.println("All bonds removed");
     }
+    // Format: FWD x,y,z -- set the direction of travel in the sensor's frame.
+    //
+    // The axis is normally learned from riding, which is right for a device
+    // that ships to someone who will never think about it, but useless in two
+    // situations that keep coming up: a bench test never generates the
+    // straight-line events the learner needs, and a unit whose axis is 90
+    // degrees out measures almost none of the braking that would teach it
+    // better. telemetry_analyze.py computes this vector from a ride's GPS
+    // speed -- an independent measurement the device itself does not have --
+    // and prints exactly this command.
+    if (v.startsWith("FWD ")) {
+      String a = v.substring(4);
+      int c1 = a.indexOf(','), c2 = a.indexOf(',', c1 + 1);
+      if (c1 > 0 && c2 > c1) {
+        float nx = a.substring(0, c1).toFloat();
+        float ny = a.substring(c1 + 1, c2).toFloat();
+        float nz = a.substring(c2 + 1).toFloat();
+        float n = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (n > 1e-3f) {
+          fwdX = nx / n; fwdY = ny / n; fwdZ = nz / n;
+
+          // Travel is horizontal by definition, and a hand-supplied vector has
+          // no reason to respect that. Project out whatever leans along
+          // gravity rather than trusting the caller, exactly as the learner
+          // does after every update.
+          float gn2 = gravX * gravX + gravY * gravY + gravZ * gravZ;
+          if (gn2 > 1e-6f) {
+            float k = (fwdX * gravX + fwdY * gravY + fwdZ * gravZ) / gn2;
+            fwdX -= gravX * k; fwdY -= gravY * k; fwdZ -= gravZ * k;
+            float fn = sqrtf(fwdX * fwdX + fwdY * fwdY + fwdZ * fwdZ);
+            if (fn > 1e-3f) { fwdX /= fn; fwdY /= fn; fwdZ /= fn; }
+          }
+
+          // Evidence weight: enough that fwdN is past the 1/n phase and the
+          // learner is in its slow-EMA regime, so a single odd ride cannot
+          // undo a measured axis -- but not infinite, so it can still be
+          // refined by riding. FWD_TAU / 0.01 s is where that handover sits.
+          fwdN = 6000;
+          fwdSkew = 0;
+          calSave();
+          Serial.printf("Travel axis set to %.3f %.3f %.3f\n", fwdX, fwdY, fwdZ);
+          devInfoPublish();
+        } else {
+          Serial.println("FWD: vector has no length, ignored");
+        }
+      } else {
+        Serial.println("FWD: expected 'FWD x,y,z'");
+      }
+    }
     // Format: OTA:ssid:password:http://ip:port/firmware.bin
     if (v.startsWith("OTA:")) {
       int p1 = v.indexOf(':', 4), p2 = v.indexOf(':', p1 + 1);

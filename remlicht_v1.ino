@@ -1545,6 +1545,16 @@ void bleStart() {
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
   
   NimBLEServer *srv = NimBLEDevice::createServer();
+
+  // Advertise again after the phone goes away. NimBLE 2.x defaults this to
+  // FALSE, so without it the very first disconnect ends the unit's radio life
+  // until someone power-cycles it: nothing is advertising, so nothing can find
+  // it to reconnect. That is invisible on the bench, where you connect once
+  // and stay connected, and infuriating on the road, where a phone locking its
+  // screen or a car door closing between the two is enough to lose the rest of
+  // the session.
+  srv->advertiseOnDisconnect(true);
+
   NimBLEService *svc = srv->createService(UUID_SERVICE);
   
   // Telemetry: open. Anyone nearby may watch the brake values (harmless,

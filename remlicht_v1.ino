@@ -1669,8 +1669,30 @@ void setup() {
   
   Wire.begin(I2C_SDA, I2C_SCL);
   pinMode(IMU_INT_PIN, INPUT);
-  
-  if (!imuDetect()) {
+
+  // Give the sensor time to come up, and try more than once.
+  //
+  // The ESP32 is out of reset and executing within ~300 ms; an MPU6050 needs
+  // its own start-up before it will answer, and a module with a regulator and
+  // a bulk capacitor takes longer still. Probing once, immediately, therefore
+  // loses a race that has nothing to do with wiring -- and the failure is
+  // maximally confusing, because the very next thing setup() does is scan the
+  // bus, by which point the chip HAS woken and the scan cheerfully reports it
+  // as present and supported. That is exactly what a boot log showed: "No IMU
+  // found", then the scan listing WHO_AM_I 0x72, then retryImuDetect()
+  // succeeding three seconds later.
+  //
+  // Retrying here rather than leaning on retryImuDetect() matters because the
+  // first seconds after power-on are not free: until an IMU is found the unit
+  // is in demo mode, and in a production build demo mode renders the fault
+  // pattern instead of braking.
+  bool found = false;
+  for (int attempt = 0; attempt < 10 && !found; attempt++) {
+    delay(50);                       // 500 ms total, well past any datasheet
+    found = imuDetect();             // start-up time for these parts
+  }
+
+  if (!found) {
     demoMode = true;
     Serial.println("*** No IMU found on I2C. DEMO mode active: the 'g' value");
     Serial.println("*** in the telemetry is a SYNTHETIC WAVE, not a measurement,");

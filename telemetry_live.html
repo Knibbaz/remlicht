@@ -215,7 +215,9 @@ const now = () => performance.now() / 1000 - t0;
 const rows = [];            // everything, for the CSV
 const trace = [];           // {t,g,lx} for the chart, trimmed to WINDOW_S
 const gpsTrace = [];        // {t,v,a}
-let lastBraking = null, sampleCount = 0, lastSampleT = 0, rateEma = 0;
+let lastBraking = null, sampleCount = 0, lastSampleT = 0;
+const RATE_WINDOW_S = 3;
+const rateWin = [];   // sample times inside the window
 let transport = null;
 
 function pushRow(kind, extra) {
@@ -236,10 +238,14 @@ function pushRow(kind, extra) {
 
 function onSample(s) {
   const t = now();
-  if (lastSampleT) {
-    const dt = t - lastSampleT;
-    if (dt > 0) rateEma = rateEma ? rateEma * 0.9 + (1 / dt) * 0.1 : 1 / dt;
-  }
+  // Count over a window, never average 1/dt. BLE hands over several
+  // notifications at one connection event, so the gaps inside a burst are a
+  // millisecond or two and 1/dt spikes to hundreds of Hz. An EMA of that is
+  // dominated by the spikes: replaying a realistic burst pattern whose true
+  // rate is 33 Hz, the old code read 357 Hz -- which is the "30 to 100+ Hz"
+  // this display used to show while the firmware sat calmly at 10.
+  rateWin.push(t);
+  while (rateWin.length && t - rateWin[0] > RATE_WINDOW_S) rateWin.shift();
   lastSampleT = t;
   sampleCount++;
 
@@ -881,9 +887,15 @@ function draw() {
   const vl = add('text', { x: W - PADR, y: PADT + 9, fill: '#4db8ff', 'font-size': 9, 'text-anchor': 'end' });
   vl.textContent = vMax + ' km/u';
 
-  $('stat').textContent = sampleCount
-    ? `${rateEma.toFixed(0)} Hz · ${sampleCount} samples` + (watchId !== null ? ' · gps' : '')
-    : $('stat').textContent;
+  if (sampleCount) {
+    // Span of the window actually held, not its nominal length: for the first
+    // few seconds after connecting the window is not full yet, and dividing by
+    // 3 s there would report a third of the real rate.
+    const span = rateWin.length > 1 ? rateWin[rateWin.length - 1] - rateWin[0] : 0;
+    const hz = span > 0.2 ? (rateWin.length - 1) / span : null;
+    $('stat').textContent = (hz === null ? '– Hz' : hz.toFixed(1) + ' Hz')
+      + ` · ${sampleCount} samples` + (watchId !== null ? ' · gps' : '');
+  }
 
   requestAnimationFrame(draw);
 }

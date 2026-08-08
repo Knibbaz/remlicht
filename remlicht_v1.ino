@@ -1718,8 +1718,22 @@ void loop() {
   updateLeds();
   
   // telemetry 10x per second
-  if (millis() - prevTelemetry > 100) {
-    prevTelemetry = millis();
+  // Phase-accurate 10 Hz: advance the deadline by exactly 100 ms rather than
+  // restarting it from now. Restarting adds however late this loop iteration
+  // was to every subsequent period, so the nominal 10 Hz became a measured
+  // 8.3 Hz -- and the loop is not the only thing adding delay, because a
+  // notification does not leave until the next BLE connection event. iOS
+  // negotiates 30 ms, and the recorded intervals land on multiples of it:
+  // 120 ms most of the time, 90 ms often, which is the "sometimes 9, sometimes
+  // 10 Hz" you can see by eye. The grid is the phone's to choose, but at least
+  // the drift on top of it is ours.
+  //
+  // Catch-up is capped: after a stall (an OTA, a long I2C retry) an
+  // uncapped deadline would fire repeatedly to "make up" samples that no
+  // longer describe anything.
+  if ((int32_t)(millis() - prevTelemetry) >= 0) {
+    prevTelemetry += 100;
+    if ((int32_t)(millis() - prevTelemetry) > 500) prevTelemetry = millis() + 100;
     char t[224];
 
     #if DEV_MODE

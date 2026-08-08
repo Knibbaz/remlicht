@@ -145,6 +145,7 @@
     <div class="row" style="margin-top:8px">
       <button class="act" id="btnCalStart">Start kalibratierit</button>
       <button class="act" id="btnCalApply" disabled>Zet as op het apparaat</button>
+      <button class="act" id="btnCalReset">Opnieuw beginnen</button>
     </div>
     <div id="calStats" style="margin-top:10px;display:none">
       <div style="height:8px;background:#0b0d10;border:1px solid var(--line);border-radius:5px;overflow:hidden">
@@ -319,6 +320,7 @@ function connectSse() {
     else if (e.kind === 'devinfo') showDevInfo(e.data);
   };
   transport = { kind: 'sse' };
+  $('calCard').hidden = false;
 }
 
 /* The two facts that decide whether a recording is worth making: has this unit
@@ -573,6 +575,23 @@ function startCal() {
   $('calStats').style.display = 'block';
   $('btnCalStart').textContent = 'Pauzeer';
   msg('Kalibratierit loopt. Trek stevig op, rem stevig af, en rij zo veel mogelijk rechtuit.');
+}
+
+/* Throwing the collected data away has to be possible, and separately from
+   pausing. What this measures is the MOUNTING, so the moment the unit is moved
+   -- remounted, knocked askew, swapped to another bike -- everything gathered
+   before that describes an orientation that no longer exists. Continuing to
+   average it in would quietly pull the new answer toward the old one, and the
+   fit would look perfectly healthy while doing it. */
+function resetCal() {
+  calEsp.length = 0;
+  calGps.length = 0;
+  calResult = null;
+  $('calBar').style.width = '0';
+  $('calNums').textContent = '';
+  $('btnCalApply').disabled = true;
+  $('calHint').textContent = 'Opnieuw begonnen. Rij een paar minuten met stevig optrekken en remmen.';
+  msg('Kalibratiedata gewist. Doe dit altijd na het verplaatsen van de unit.');
 }
 
 /* ---------- the phone's own IMU ----------
@@ -875,11 +894,20 @@ $('btnBle').addEventListener('click', connectBle);
 $('btnGps').addEventListener('click', startGps);
 $('btnImu').addEventListener('click', startImu);
 $('btnCalStart').addEventListener('click', startCal);
+$('btnCalReset').addEventListener('click', resetCal);
 $('btnCalApply').addEventListener('click', () => {
   if (!calResult || !calResult.axis) return;
-  const a = calResult.axis.map(v => v.toFixed(3)).join(',');
-  sendCmd('FWD ' + a);
-  $('calHint').textContent = 'Verstuurd. Rij verder en kijk of het remlicht nu bij remmen aangaat.';
+  const cmd = 'FWD ' + calResult.axis.map(v => v.toFixed(3)).join(',');
+  if (transport && transport.kind === 'ble') {
+    sendCmd(cmd);
+    $('calHint').textContent = 'Verstuurd. Rij verder en kijk of het remlicht nu bij remmen aangaat.';
+  } else {
+    // Over de SSE-route houdt de Mac de BLE-link, dus de pagina kan niet
+    // schrijven. Toon de regel dan in plaats van hem te versturen -- hem
+    // overtypen in de terminal is een stap, hem niet kunnen zien is een muur.
+    $('calHint').textContent = 'Typ dit in de terminal van telemetry_monitor.py:  ' + cmd;
+    msg('Deze route kan niet naar het apparaat schrijven. De regel staat hierboven.');
+  }
 });
 // Refitting on every sample would be wasteful and jittery; twice a second is
 // faster than the 1 Hz stream that feeds it.

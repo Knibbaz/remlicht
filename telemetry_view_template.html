@@ -198,15 +198,39 @@
   .chip.info { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
   .chip .detail { color: var(--ink-2); font-family: var(--mono); font-size: 12.5px; }
 
-  /* ---- route map ---- */
+  /* ---- route map ----
+     Side by side with the channel stack, and the map column sticks so it
+     stays in view while the charts scroll: the whole point of having both is
+     reading one against the other, which a map that scrolls away defeats. */
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 400px;
+    gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 1080px) {
+    .split { grid-template-columns: minmax(0, 1fr); }
+    .mapwrap { position: static !important; }
+  }
   .mapwrap {
     background: var(--surface);
     border: 1px solid var(--hairline);
     border-radius: 10px;
     padding: 12px;
-    margin-bottom: 14px;
+    position: sticky;
+    top: 14px;
   }
   .mapwrap svg { display: block; width: 100%; height: auto; cursor: crosshair; }
+  #leaf { width: 100%; height: 420px; border-radius: 7px; }
+  /* Leaflet paints its own white ground; without this the map is a bright
+     slab in the middle of the dark theme while the tiles load. */
+  .leaflet-container { background: var(--grid); font: inherit; }
+  .leaflet-control-attribution {
+    background: var(--surface) !important;
+    color: var(--muted) !important;
+    font-size: 10px !important;
+  }
+  .leaflet-control-attribution a { color: var(--ink-2) !important; }
   .maplegend {
     display: flex; gap: 16px; flex-wrap: wrap; align-items: center;
     color: var(--ink-2); font-size: 12.5px; margin-top: 8px;
@@ -303,7 +327,11 @@
        een pagina die juist offline moet werken, en je coordinaten naar een
        tegelserver sturen. De vorm van je rit is genoeg om een stuk terug te
        vinden -- straatnamen voegen daar niets aan toe wat je zelf niet weet. -->
+  <div class="split">
+  <div class="stack" id="stack"></div>
+
   <div class="mapwrap" id="mapwrap" hidden>
+    <div id="leaf" hidden></div>
     <svg id="map" viewBox="0 0 600 380" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="maplegend">
       <span><i style="background:var(--crit)"></i>remlicht aan</span>
@@ -312,8 +340,7 @@
       <span id="mapinfo"></span>
     </div>
   </div>
-
-  <div class="stack" id="stack"></div>
+  </div>
 
   <div class="tablewrap" id="tablewrap" hidden>
     <div class="tablenote">Elke waarde uit de grafieken, ongefilterd. Eén rij per firmware-sample; kolommen
@@ -872,12 +899,14 @@ function buildTimeAxis(tMax) {
 
 const MAP_CORNER_G = 0.15;
 let MAPPTS = [];        // {x, y, t, brake, corner}
+let MAPLL = [];         // [lat, lon] per fix, voor Leaflet
 
 function mapBuild() {
   const wrap = document.getElementById('mapwrap');
   const svg = document.getElementById('map');
   svg.textContent = '';
   MAPPTS = [];
+  MAPLL = [];
   const G = (DATA && DATA.gps) ? DATA.gps.filter(p => p.lat !== null && p.lon !== null) : [];
   if (G.length < 3) { wrap.hidden = true; return; }
 
@@ -928,6 +957,7 @@ function mapBuild() {
       x: ox + (raw[i].x - minx) * sc, y: oy + (raw[i].y - miny) * sc,
       t, brake, corner,
     });
+    MAPLL.push([G[i].lat, G[i].lon]);
   }
 
   const el = (n, a) => {
@@ -984,9 +1014,19 @@ function mapBuild() {
   wrap.hidden = false;
   document.getElementById('mapinfo').textContent =
     MAPPTS.length + ' fixes · ' + MAPPTS.filter(p => p.brake).length + ' met remlicht';
+  leafBuild();
 }
 
 function mapCursor(t) {
+  if (LDOT && MAPPTS.length) {
+    if (t === null) { LDOT.setStyle({ opacity: 0 }); }
+    else {
+      let bi = 0;
+      for (let i = 0; i < MAPPTS.length; i++)
+        if (Math.abs(MAPPTS[i].t - t) < Math.abs(MAPPTS[bi].t - t)) bi = i;
+      LDOT.setLatLng(MAPLL[bi]).setStyle({ opacity: 1 });
+    }
+  }
   const dot = document.getElementById('mapdot');
   if (!dot || !MAPPTS.length) return;
   if (t === null) { dot.setAttribute('cx', -99); dot.setAttribute('cy', -99); return; }
@@ -1015,6 +1055,111 @@ function mapClickInit() {
     for (let i = 0; i < DATA.samples.length; i++)
       if (Math.abs(DATA.samples[i].t - best.t) < Math.abs(DATA.samples[bi].t - best.t)) bi = i;
     setCursor(bi);
+  });
+}
+
+/* ---------- Leaflet, when there is a network ----------
+
+   Tiles are the one thing in this page that cannot be self-contained: they
+   come from a tile server at viewing time. That costs two things worth being
+   explicit about -- the page stops working offline, and every pan tells
+   openstreetmap.org roughly where you were riding.
+
+   So Leaflet is OPTIONAL. It is fetched at runtime, and if the fetch fails --
+   no network, blocked CDN, a laptop on a train -- the tile-free SVG map drawn
+   below takes over and the page keeps working. Subresource integrity is
+   pinned so a compromised CDN cannot quietly become script running against
+   your recordings.
+
+   circleMarker and polyline only, never L.marker: the default marker pulls
+   PNGs out of Leaflet's CSS by relative URL, which would 404 against this
+   page and leave broken images behind. */
+
+const LEAFLET_JS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+const LEAFLET_CSS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+const LEAFLET_JS_SRI = 'sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH';
+const LEAFLET_CSS_SRI = 'sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H';
+
+let leafletPromise = null;
+let LMAP = null, LLAYERS = null, LDOT = null;
+
+function loadLeaflet() {
+  if (leafletPromise) return leafletPromise;
+  leafletPromise = new Promise((resolve, reject) => {
+    if (window.L) return resolve(window.L);
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = LEAFLET_CSS;
+    css.integrity = LEAFLET_CSS_SRI;
+    css.crossOrigin = 'anonymous';
+    document.head.append(css);
+    const js = document.createElement('script');
+    js.src = LEAFLET_JS;
+    js.integrity = LEAFLET_JS_SRI;
+    js.crossOrigin = 'anonymous';
+    js.onload = () => window.L ? resolve(window.L) : reject(new Error('geen L'));
+    js.onerror = () => reject(new Error('Leaflet niet bereikbaar'));
+    document.head.append(js);
+  });
+  return leafletPromise;
+}
+
+function leafBuild() {
+  if (!MAPPTS.length || !MAPLL.length) return;
+  loadLeaflet().then(L => {
+    const host = document.getElementById('leaf');
+    const cs = getComputedStyle(document.documentElement);
+    const C = k => cs.getPropertyValue(k).trim();
+    host.hidden = false;
+    document.getElementById('map').hidden = true;
+
+    if (!LMAP) {
+      LMAP = L.map(host, { zoomControl: true, attributionControl: true });
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      }).addTo(LMAP);
+      LMAP.on('click', ev => {
+        // Nearest fix to the click, then the sample nearest that fix's time --
+        // same two-step hop the SVG map does, so both views seek identically.
+        let best = null, bd = Infinity;
+        for (let i = 0; i < MAPLL.length; i++) {
+          const d = LMAP.distance(ev.latlng, MAPLL[i]);
+          if (d < bd) { bd = d; best = i; }
+        }
+        if (best === null || !DATA) return;
+        const t = MAPPTS[best].t;
+        let bi = 0;
+        for (let i = 0; i < DATA.samples.length; i++)
+          if (Math.abs(DATA.samples[i].t - t) < Math.abs(DATA.samples[bi].t - t)) bi = i;
+        setCursor(bi);
+      });
+    }
+    if (LLAYERS) LLAYERS.forEach(l => LMAP.removeLayer(l));
+    LLAYERS = [];
+
+    const add = l => { l.addTo(LMAP); LLAYERS.push(l); return l; };
+    add(L.polyline(MAPLL, { color: C('--muted'), weight: 3, opacity: 0.9 }));
+    for (let i = 1; i < MAPPTS.length; i++) {
+      const a = MAPPTS[i - 1], b = MAPPTS[i];
+      if (a.corner > MAP_CORNER_G || b.corner > MAP_CORNER_G)
+        add(L.polyline([MAPLL[i - 1], MAPLL[i]], { color: C('--warn'), weight: 8, opacity: 0.5 }));
+      if (a.brake && b.brake)
+        add(L.polyline([MAPLL[i - 1], MAPLL[i]], { color: C('--crit'), weight: 5 }));
+    }
+    add(L.circleMarker(MAPLL[0], { radius: 6, color: C('--surface'), weight: 2,
+                                   fillColor: C('--good'), fillOpacity: 1 }));
+    add(L.circleMarker(MAPLL[MAPLL.length - 1], { radius: 6, color: C('--surface'), weight: 2,
+                                                  fillColor: C('--crit'), fillOpacity: 1 }));
+    LDOT = add(L.circleMarker(MAPLL[0], { radius: 7, color: C('--ink'), weight: 2,
+                                          fill: false, opacity: 0 }));
+    LMAP.fitBounds(L.latLngBounds(MAPLL), { padding: [18, 18] });
+    // The container was hidden while the browser laid the page out, so Leaflet
+    // measured nothing. Without this the tiles cover a corner of the box.
+    setTimeout(() => LMAP.invalidateSize(), 0);
+  }).catch(err => {
+    // Offline is a normal way to read a recording, not an error state.
+    document.getElementById('mapinfo').textContent += ' · geen tegels (' + err.message + ')';
   });
 }
 

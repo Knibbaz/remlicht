@@ -194,7 +194,28 @@
   :root[data-theme="dark"] .chip.warn .tag { color: var(--warn); }
   @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .chip.warn .tag { color: var(--warn); } }
   .chip.ok .tag { color: var(--good); }
+  .chip.info .tag { color: var(--muted); }
+  .chip.info { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
   .chip .detail { color: var(--ink-2); font-family: var(--mono); font-size: 12.5px; }
+
+  /* ---- route map ---- */
+  .mapwrap {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    padding: 12px;
+    margin-bottom: 14px;
+  }
+  .mapwrap svg { display: block; width: 100%; height: auto; cursor: crosshair; }
+  .maplegend {
+    display: flex; gap: 16px; flex-wrap: wrap; align-items: center;
+    color: var(--ink-2); font-size: 12.5px; margin-top: 8px;
+  }
+  .maplegend i {
+    display: inline-block; width: 12px; height: 3px;
+    border-radius: 2px; vertical-align: middle; margin-right: 6px;
+  }
+  #mapinfo { font-family: var(--mono); margin-left: auto; }
 
   /* ---- channel stack ---- */
   .stack {
@@ -256,7 +277,9 @@
     <p class="lede">
       Elk kanaal deelt dezelfde tijdas. Beweeg de muis (of gebruik de pijltjestoetsen)
       om alle waarden op hetzelfde moment af te lezen. Rode banden zijn de momenten
-      waarop de firmware besloot dat er geremd werd.
+      waarop de firmware besloot dat er geremd werd. Naast het remlicht zelf staan
+      de GPS-snelheid en de IMU van de telefoon: elk op zijn eigen meetritme, want
+      de telefoon meet sneller dan de firmware en de GPS veel langzamer.
     </p>
   </header>
 
@@ -276,10 +299,26 @@
   <div class="stats" id="stats"></div>
   <div class="findings" id="findings"></div>
 
+  <!-- De route. Geen kaarttegels: die zouden een netwerkverbinding eisen van
+       een pagina die juist offline moet werken, en je coordinaten naar een
+       tegelserver sturen. De vorm van je rit is genoeg om een stuk terug te
+       vinden -- straatnamen voegen daar niets aan toe wat je zelf niet weet. -->
+  <div class="mapwrap" id="mapwrap" hidden>
+    <svg id="map" viewBox="0 0 600 380" preserveAspectRatio="xMidYMid meet"></svg>
+    <div class="maplegend">
+      <span><i style="background:var(--crit)"></i>remlicht aan</span>
+      <span><i style="background:var(--warn)"></i>bocht &gt; 0,15 g</span>
+      <span><i style="background:var(--muted)"></i>route</span>
+      <span id="mapinfo"></span>
+    </div>
+  </div>
+
   <div class="stack" id="stack"></div>
 
   <div class="tablewrap" id="tablewrap" hidden>
-    <div class="tablenote">Elke waarde uit de grafieken, ongefilterd. Rijen met een rode rand zijn samples waarin het remlicht aanstond.</div>
+    <div class="tablenote">Elke waarde uit de grafieken, ongefilterd. Eén rij per firmware-sample; kolommen
+      van de GPS en de telefoon tonen hun dichtstbijzijnde meting in de tijd, en herhalen zich dus.
+      Rijen met een rode rand zijn samples waarin het remlicht aanstond.</div>
     <table id="table"></table>
   </div>
 
@@ -307,6 +346,7 @@ const GATE_JAM = 1 + GATE_HI * GATE_HI / 2; // |a| at rest above this jams the g
 const GYRO_BIAS_TOL = 3.0;                  // deg/s
 const STILL_ACCEL_SD = 0.03;                // g
 const MAX_BRAKE_RUN_S = 15.0;               // s
+const G0 = 9.80665;                         // m/s^2 per g
 
 /* ---------- CSV ---------- */
 function parseCSV(text) {
@@ -329,31 +369,78 @@ function parseCSV(text) {
 }
 
 const NUM = ['t_mono', 'g', 'ax', 'ay', 'az', 'lx', 'wx', 'wy', 'wz', 'trust', 'frozen', 'heapk'];
+const GPS_NUM = ['t_mono', 'speed', 'lat', 'lon', 'gacc'];
+const PHONE_NUM = ['t_mono', 'pax', 'pay', 'paz', 'pgx', 'pgy', 'pgz', 'phead'];
 
+/* A recording carries three streams at three rates, and they are kept apart on
+   purpose: resampling the phone's 20 Hz onto the firmware's 9 Hz would throw
+   away exactly the detail you opened the phone stream to see. Each channel
+   therefore points at its own rows and they merely share the time axis. */
 function load(text, name) {
   const { head, rows } = parseCSV(text);
   const idx = Object.fromEntries(head.map((h, i) => [h, i]));
-  const samples = [], events = [];
+  const num = (r, k) => {
+    const v = idx[k] === undefined ? '' : r[idx[k]];
+    return (v === '' || v === undefined) ? null : parseFloat(v);
+  };
+  const samples = [], events = [], gps = [], phone = [];
   for (const r of rows) {
     const kind = r[idx.kind];
+    if (kind === 'gps') {
+      const p = { kind };
+      for (const k of GPS_NUM) p[k] = num(r, k);
+      if (p.t_mono !== null) gps.push(p);
+      continue;
+    }
+    if (kind === 'phone') {
+      const p = { kind };
+      for (const k of PHONE_NUM) p[k] = num(r, k);
+      if (p.t_mono === null) continue;
+      // m/s^2 out of CoreMotion; g here, so it sits beside the firmware's axes
+      // on the same scale. rotationRate is already deg/s, like wx/wy/wz.
+      for (const k of ['pax', 'pay', 'paz'])
+        if (p[k] !== null) p[k] /= G0;
+      p.pmag = (p.pax !== null && p.pay !== null && p.paz !== null)
+        ? Math.sqrt(p.pax * p.pax + p.pay * p.pay + p.paz * p.paz) : null;
+      phone.push(p);
+      continue;
+    }
     if (kind !== 'sample') { events.push({ kind, t: parseFloat(r[idx.t_mono]) }); continue; }
     const s = { kind };
-    for (const k of NUM) {
-      const v = idx[k] === undefined ? '' : r[idx[k]];
-      s[k] = (v === '' || v === undefined) ? null : parseFloat(v);
-    }
-    s.braking = r[idx.braking] === 'True';
-    s.demo = r[idx.demo] === 'True';
-    s.gyro = r[idx.gyro] === 'True';
+    for (const k of NUM) s[k] = num(r, k);
+    // telemetry_monitor.py writes Python's "True"/"False"; telemetry_live.html
+    // writes JavaScript's "true"/"false". Testing for one of them silently
+    // dropped every brake event out of recordings made by the other -- the
+    // bands simply never drew, and nothing said why.
+    const bool = k => String(r[idx[k]] ?? '').toLowerCase() === 'true';
+    s.braking = bool('braking');
+    s.demo = bool('demo');
+    s.gyro = bool('gyro');
     if (s.ax !== null && s.ay !== null && s.az !== null)
       s.mag = Math.sqrt(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
     else s.mag = null;
     samples.push(s);
   }
-  const t0 = samples.length ? samples[0].t_mono : 0;
-  samples.forEach(s => { s.t = s.t_mono - t0; });
+
+  gps.sort((a, b) => a.t_mono - b.t_mono);
+  phone.sort((a, b) => a.t_mono - b.t_mono);
+  gps.forEach(p => { p.kmh = p.speed === null ? null : p.speed * 3.6; });
+  // dv/dt by central difference, as in telemetry_analyze.py: a backward
+  // difference would put the derivative half a fix late, and at 1 Hz that is
+  // 500 ms of avoidable lag on top of the lag the fix already carries.
+  for (let i = 0; i < gps.length; i++) {
+    gps[i].gdvdt = null;
+    const a = gps[i - 1], b = gps[i + 1];
+    if (!a || !b || a.speed === null || b.speed === null) continue;
+    const dt = b.t_mono - a.t_mono;
+    if (dt > 0) gps[i].gdvdt = ((b.speed - a.speed) / dt) / G0;
+  }
+
+  const firsts = [samples, gps, phone].filter(a => a.length).map(a => a[0].t_mono);
+  const t0 = firsts.length ? Math.min(...firsts) : 0;
+  for (const a of [samples, gps, phone]) a.forEach(r => { r.t = r.t_mono - t0; });
   events.forEach(e => { e.t = e.t - t0; });
-  return { name, samples, events, head };
+  return { name, samples, events, gps, phone, head };
 }
 
 const col = (ss, k) => ss.map(s => s[k]).filter(v => v !== null && v !== undefined && !Number.isNaN(v));
@@ -364,11 +451,24 @@ const fmt = (v, d = 2) => v === null || v === undefined || Number.isNaN(v) ? '--
 /* ---------- channels ---------- */
 function channels(d) {
   const has = k => col(d.samples, k).length > 0;
+  const hasG = k => col(d.gps, k).length > 0;
+  const hasP = k => col(d.phone, k).length > 0;
   const c = [];
   c.push({
     id: 'g', name: 'Remsignaal', unit: 'g', dec: 3,
     series: [{ key: 'g', label: 'g', slot: 1 }],
     refs: threshold(d) === null ? [] : [{ v: threshold(d), label: 'drempel (afgeleid)', dash: true }]
+  });
+  // GPS sits directly under the brake signal because it is the only stream
+  // that is not an accelerometer: it says whether you were actually slowing.
+  if (hasG('kmh')) c.push({
+    id: 'speed', name: 'Snelheid (GPS)', unit: 'km/h', dec: 1, rows: d.gps,
+    series: [{ key: 'kmh', label: 'v', slot: 1 }], refs: [{ v: 0, label: 'stilstand', dash: true }]
+  });
+  if (hasG('gdvdt')) c.push({
+    id: 'gdvdt', name: 'Langsversnelling uit GPS', unit: 'g', dec: 2, rows: d.gps,
+    series: [{ key: 'gdvdt', label: 'dv/dt', slot: 2 }],
+    refs: [{ v: 0, label: 'constante snelheid', dash: true }]
   });
   if (has('ax')) c.push({
     id: 'accel', name: 'Ruwe versnelling', unit: 'g', dec: 2,
@@ -389,6 +489,20 @@ function channels(d) {
     id: 'gyro', name: 'Draaisnelheid', unit: '°/s', dec: 1,
     series: [{ key: 'wx', label: 'wx', slot: 1 }, { key: 'wy', label: 'wy', slot: 2 }, { key: 'wz', label: 'wz', slot: 3 }],
     refs: [{ v: 0, label: 'stilstand', dash: true }]
+  });
+  if (hasP('pax')) c.push({
+    id: 'pacc', name: 'Telefoon-versnelling', unit: 'g (zwaartekracht eruit)', dec: 2, rows: d.phone,
+    series: [{ key: 'pax', label: 'pax', slot: 1 }, { key: 'pay', label: 'pay', slot: 2 }, { key: 'paz', label: 'paz', slot: 3 }],
+    refs: [{ v: 0, label: '', dash: false }]
+  });
+  if (hasP('pgx')) c.push({
+    id: 'pgyro', name: 'Telefoon-draaisnelheid', unit: '°/s', dec: 1, rows: d.phone,
+    series: [{ key: 'pgx', label: 'α', slot: 1 }, { key: 'pgy', label: 'β', slot: 2 }, { key: 'pgz', label: 'γ', slot: 3 }],
+    refs: [{ v: 0, label: 'stilstand', dash: true }]
+  });
+  if (hasP('phead')) c.push({
+    id: 'phead', name: 'Kompaskoers telefoon', unit: '° t.o.v. noord', dec: 0, rows: d.phone,
+    series: [{ key: 'phead', label: 'koers', slot: 1 }], domain: [0, 360], wrap: 360
   });
   if (has('trust')) c.push({
     id: 'trust', name: 'Vertrouwen in accelerometer', unit: '0–1', dec: 2,
@@ -417,9 +531,41 @@ function threshold(d) {
 /* ---------- checks (mirrors telemetry_analyze.py) ---------- */
 function checks(d) {
   const out = [], S = d.samples;
-  if (!S.length) return [{ level: 'fail', text: 'Geen samples in dit bestand', detail: '' }];
+
+  // Which streams a recording carries decides what the rest can mean, so it is
+  // stated first -- and it survives the early exits below, where knowing that
+  // there was a phone and a GPS is exactly what tells you the file is salvageable.
+  // Rate from the median gap, as telemetry_analyze.py does it: a mean over the
+  // span reads far too low when the stream dropped out for a few seconds, and
+  // the dropout is worth naming separately anyway.
+  const rate = rows => {
+    if (rows.length < 2) return '';
+    const gaps = [];
+    for (let i = 1; i < rows.length; i++) if (rows[i].t > rows[i - 1].t) gaps.push(rows[i].t - rows[i - 1].t);
+    if (!gaps.length) return '';
+    gaps.sort((a, b) => a - b);
+    const worst = gaps[gaps.length - 1];
+    return ', ' + fmt(1 / gaps[gaps.length >> 1], 1) + ' Hz'
+         + (worst > 2 ? ', gat van ' + fmt(worst, 1) + ' s' : '');
+  };
+  const srcs = [];
+  if (S.length) srcs.push('esp32 ' + S.length + ' rijen' + rate(S));
+  if (d.phone.length) srcs.push('telefoon-IMU ' + d.phone.length + ' rijen' + rate(d.phone));
+  if (d.gps.length) srcs.push('gps ' + d.gps.length + ' fixes' + rate(d.gps));
+  out.push({ level: 'info', text: srcs.length ? 'Bronnen: ' + srcs.join('  ·  ') : 'Geen herkenbare bronnen',
+             detail: d.gps.length ? '' : 'zonder GPS is er niets om de versnellingen tegen af te zetten' });
+
+  if (!S.length) return out.concat([{ level: 'fail', text: 'Geen samples in dit bestand', detail: '' }]);
   if (S.some(s => s.demo))
-    return [{ level: 'fail', text: 'DEMO-modus: geen IMU gevonden, g is een synthetische golf', detail: 'niets hieronder is een meting' }];
+    return out.concat([{ level: 'fail', text: 'DEMO-modus: geen IMU gevonden, g is een synthetische golf', detail: 'niets hieronder is een meting' }]);
+
+  // CoreMotion's `acceleration` is gravity-free and sits at ~0 g at rest; the
+  // fallback the recorder uses when a browser withholds it is not, and sits at
+  // ~1 g. The magnitude is the only way back to which one was logged.
+  const pmag = col(d.phone, 'pmag');
+  if (pmag.length && mean(pmag) > 0.7)
+    out.push({ level: 'warn', text: 'Telefoon logde versnelling MET zwaartekracht',
+               detail: '|a| gemiddeld ' + fmt(mean(pmag), 2) + ' g, verwacht ~0 g' });
 
   const modern = col(S, 'lx').length && col(S, 'trust').length && col(S, 'frozen').length;
   if (!modern) out.push({ level: 'warn', text: 'Oud CSV-schema zonder lx/trust/frozen', detail: 'stilstand-checks overgeslagen' });
@@ -484,6 +630,40 @@ const H = 84;
 
 let DATA = null, CHANS = [], cursor = null, plotW = 600;
 
+/* Rows behind a channel: its own stream, or the firmware samples by default. */
+const rowsOf = ch => ch.rows || DATA.samples;
+
+/* Nearest row to time `t`, or null when the stream has nothing near enough.
+   "Near enough" is twice the stream's own median spacing, so a 1 Hz GPS fix
+   still answers the cursor while a gap in the recording reads as blank rather
+   than as a stale value smeared across it. */
+function tolOf(rows) {
+  if (rows.length < 2) return 1.0;
+  const gaps = [];
+  for (let i = 1; i < rows.length; i++) gaps.push(rows[i].t - rows[i - 1].t);
+  gaps.sort((a, b) => a - b);
+  return Math.max(0.05, 2 * gaps[gaps.length >> 1]);
+}
+
+function at(ch, t) {
+  const rows = rowsOf(ch);
+  if (!rows.length) return null;
+  if (ch._tol === undefined) ch._tol = tolOf(rows);
+  let lo = 0, hi = rows.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (rows[mid].t <= t) lo = mid; else hi = mid; }
+  const a = rows[lo], b = rows[hi];
+  const r = Math.abs(a.t - t) <= Math.abs(b.t - t) ? a : b;
+  return Math.abs(r.t - t) <= ch._tol ? r : null;
+}
+
+/* The shared axis has to cover every stream: the phone and the GPS keep
+   logging for a moment after the last firmware sample, and cutting the axis at
+   the firmware's end would silently crop their tails. */
+function spanOf(d) {
+  const ends = [d.samples, d.gps, d.phone].filter(a => a && a.length).map(a => a[a.length - 1].t);
+  return Math.max(1, ...ends);
+}
+
 function bandRuns(S) {
   const runs = [];
   let start = null;
@@ -508,10 +688,11 @@ function niceTicks(lo, hi, n) {
 function renderStack() {
   const stack = document.getElementById('stack');
   stack.textContent = '';
-  if (!DATA || !DATA.samples.length) return;
+  if (!DATA || !(DATA.samples.length || DATA.gps.length || DATA.phone.length)) return;
 
   const S = DATA.samples;
-  const tMax = S[S.length - 1].t || 1;
+  const tMax = spanOf(DATA);
+  mapCursor(valid ? s.t : null);
   const runs = bandRuns(S);
 
   for (const ch of CHANS) {
@@ -543,7 +724,7 @@ function renderStack() {
     plot.tabIndex = 0;
     plot.setAttribute('role', 'img');
     plot.setAttribute('aria-label', ch.name + ' over ' + fmt(tMax, 1) + ' seconden');
-    plot.append(buildSvg(ch, S, tMax, runs));
+    plot.append(buildSvg(ch, tMax, runs));
 
     row.append(rail, plot);
     stack.append(row);
@@ -563,12 +744,13 @@ function renderStack() {
 
 function xScale(t, tMax, w) { return PAD.l + (t / tMax) * (w - PAD.l - PAD.r); }
 
-function buildSvg(ch, S, tMax, runs) {
+function buildSvg(ch, tMax, runs) {
   const w = plotW, h = H;
+  const R = rowsOf(ch);
   const svg = el('svg', { viewBox: '0 0 ' + w + ' ' + h, width: w, height: h, 'data-chan': ch.id });
 
   let lo = Infinity, hi = -Infinity;
-  for (const s of ch.series) for (const v of col(S, s.key)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  for (const s of ch.series) for (const v of col(R, s.key)) { if (v < lo) lo = v; if (v > hi) hi = v; }
   for (const r of (ch.refs || [])) { if (r.v < lo) lo = r.v; if (r.v > hi) hi = r.v; }
   if (ch.domain) { lo = ch.domain[0]; hi = ch.domain[1]; }
   if (!isFinite(lo)) { lo = 0; hi = 1; }
@@ -616,9 +798,12 @@ function buildSvg(ch, S, tMax, runs) {
   const ends = [];
   for (const s of ch.series) {
     let dstr = '', pen = false, last = null;
-    for (const p of S) {
+    for (const p of R) {
       const v = p[s.key];
       if (v === null || v === undefined || Number.isNaN(v)) { pen = false; continue; }
+      // A compass crossing north jumps 359 -> 1; drawing that would rule a
+      // vertical line through the whole plot, so lift the pen instead.
+      if (ch.wrap && last && Math.abs(v - last.v) > ch.wrap / 2) pen = false;
       const px = xScale(p.t, tMax, w), py = y(v);
       dstr += (pen ? 'L' : 'M') + px.toFixed(1) + ' ' + py.toFixed(1) + ' ';
       pen = true; last = { x: px, y: py, v };
@@ -675,6 +860,164 @@ function buildTimeAxis(tMax) {
   return svg;
 }
 
+/* ---------- route map ----------
+
+   Equirectangular with a cos(latitude) correction on longitude: over a ride of
+   a few kilometres that is indistinguishable from a proper projection, and it
+   needs no library, no tiles and no network. The point of the map is to find
+   a stretch again ("that roundabout"), which shape alone answers.
+
+   Colour carries the two things the time axis makes hard to see at once:
+   where the brake light was on, and where the vehicle was cornering hard. */
+
+const MAP_CORNER_G = 0.15;
+let MAPPTS = [];        // {x, y, t, brake, corner}
+
+function mapBuild() {
+  const wrap = document.getElementById('mapwrap');
+  const svg = document.getElementById('map');
+  svg.textContent = '';
+  MAPPTS = [];
+  const G = (DATA && DATA.gps) ? DATA.gps.filter(p => p.lat !== null && p.lon !== null) : [];
+  if (G.length < 3) { wrap.hidden = true; return; }
+
+  // Discard fixes that sit exactly on top of each other: a stationary GPS
+  // wanders a few metres and would draw a scribble at every traffic light.
+  const lat0 = G[Math.floor(G.length / 2)].lat;
+  const kx = Math.cos(lat0 * Math.PI / 180);
+  let minx = Infinity, maxx = -Infinity, miny = Infinity, maxy = -Infinity;
+  const raw = G.map(p => ({ x: p.lon * kx, y: -p.lat, t: p.t_mono }));
+  for (const p of raw) {
+    minx = Math.min(minx, p.x); maxx = Math.max(maxx, p.x);
+    miny = Math.min(miny, p.y); maxy = Math.max(maxy, p.y);
+  }
+  const W = 600, H = 380, PAD = 18;
+  const span = Math.max(maxx - minx, maxy - miny, 1e-9);
+  const sc = Math.min((W - 2 * PAD) / span, (H - 2 * PAD) / span);
+  const ox = (W - (maxx - minx) * sc) / 2, oy = (H - (maxy - miny) * sc) / 2;
+
+  // Lateral acceleration per fix, from the heading rate -- the same quantity
+  // telemetry_bench.py labels corners with.
+  const bear = (a, b) => {
+    const r = Math.PI / 180;
+    const la1 = a.lat * r, la2 = b.lat * r, dl = (b.lon - a.lon) * r;
+    return Math.atan2(Math.sin(dl) * Math.cos(la2),
+      Math.cos(la1) * Math.sin(la2) - Math.sin(la1) * Math.cos(la2) * Math.cos(dl));
+  };
+  const S = DATA.samples;
+  for (let i = 0; i < G.length; i++) {
+    let corner = 0;
+    if (i > 0 && i < G.length - 1 && G[i].speed !== null && G[i].speed > 3) {
+      const dt = G[i + 1].t_mono - G[i - 1].t_mono;
+      if (dt > 0) {
+        let d = bear(G[i], G[i + 1]) - bear(G[i - 1], G[i]);
+        while (d > Math.PI) d -= 2 * Math.PI;
+        while (d < -Math.PI) d += 2 * Math.PI;
+        corner = Math.abs(G[i].speed * (d / dt) / 9.80665);
+      }
+    }
+    // Was the light on anywhere near this fix? The firmware samples ~10x
+    // faster, so ask the samples rather than the fix.
+    const t = G[i].t_mono;
+    let brake = false;
+    for (const s of S) {
+      if (s.t_mono > t + 0.5) break;
+      if (s.t_mono >= t - 0.5 && s.braking) { brake = true; break; }
+    }
+    MAPPTS.push({
+      x: ox + (raw[i].x - minx) * sc, y: oy + (raw[i].y - miny) * sc,
+      t, brake, corner,
+    });
+  }
+
+  const el = (n, a) => {
+    const e = document.createElementNS('http://www.w3.org/2000/svg', n);
+    for (const k in a) e.setAttribute(k, a[k]);
+    svg.appendChild(e); return e;
+  };
+  // From the theme tokens, not hard-coded hex: this page follows the reader's
+  // light/dark setting and a fixed palette would be unreadable in one of them.
+  const cs = getComputedStyle(document.documentElement);
+  const C = k => cs.getPropertyValue(k).trim();
+  const cTrack = C('--muted'), cBrake = C('--crit'), cCorner = C('--warn'),
+        cInk = C('--ink'), cSurf = C('--surface'), cOk = C('--good');
+  // Base track first, then the coloured overlays on top of it, so a segment
+  // that is both never hides the fact.
+  const d = MAPPTS.map((p, i) => (i ? 'L' : 'M') + p.x.toFixed(1) + ' ' + p.y.toFixed(1)).join('');
+  el('path', { d, fill: 'none', stroke: cTrack, 'stroke-width': 2.5,
+               'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+  for (let i = 1; i < MAPPTS.length; i++) {
+    const a = MAPPTS[i - 1], b = MAPPTS[i];
+    if (a.corner > MAP_CORNER_G || b.corner > MAP_CORNER_G)
+      el('line', { x1: a.x, y1: a.y, x2: b.x, y2: b.y, stroke: cCorner,
+                   'stroke-width': 6, 'stroke-linecap': 'round', opacity: 0.55 });
+  }
+  for (let i = 1; i < MAPPTS.length; i++) {
+    const a = MAPPTS[i - 1], b = MAPPTS[i];
+    if (a.brake && b.brake)
+      el('line', { x1: a.x, y1: a.y, x2: b.x, y2: b.y, stroke: cBrake,
+                   'stroke-width': 4, 'stroke-linecap': 'round' });
+  }
+  const s0 = MAPPTS[0], s1 = MAPPTS[MAPPTS.length - 1];
+  el('circle', { cx: s0.x, cy: s0.y, r: 5, fill: cOk, stroke: cSurf, 'stroke-width': 1.5 });
+  el('circle', { cx: s1.x, cy: s1.y, r: 5, fill: cBrake, stroke: cSurf, 'stroke-width': 1.5 });
+  el('circle', { cx: -99, cy: -99, r: 6, fill: 'none', stroke: cInk,
+                 'stroke-width': 2, id: 'mapdot' });
+
+  // Metres per SVG unit, for the scale bar. sc is PIXELS PER DEGREE, so a
+  // pixel spans 1/sc degrees and therefore 111320/sc metres -- one degree of
+  // latitude being 111.32 km anywhere on the planet, and longitude having been
+  // scaled by cos(lat) above so both axes are in the same units.
+  const mPerUnit = 111320 / sc;
+  // Snap to a 1-2-5 sequence rather than a power of ten: powers alone jump by
+  // 10x, so a target of 350 m rounds to 1 km and draws a bar wider than half
+  // the map.
+  const want = 120 * mPerUnit;
+  const decade = Math.pow(10, Math.floor(Math.log10(want)));
+  const barM = [1, 2, 5, 10].map(k => k * decade).find(v => v >= want) || 10 * decade;
+  const barU = barM / mPerUnit;
+  el('line', { x1: PAD, y1: H - 10, x2: PAD + barU, y2: H - 10, stroke: cTrack, 'stroke-width': 2 });
+  const lab = el('text', { x: PAD + barU / 2, y: H - 15, fill: cTrack,
+                           'font-size': 11, 'text-anchor': 'middle' });
+  lab.textContent = barM >= 1000 ? (barM / 1000) + ' km' : barM + ' m';
+
+  wrap.hidden = false;
+  document.getElementById('mapinfo').textContent =
+    MAPPTS.length + ' fixes · ' + MAPPTS.filter(p => p.brake).length + ' met remlicht';
+}
+
+function mapCursor(t) {
+  const dot = document.getElementById('mapdot');
+  if (!dot || !MAPPTS.length) return;
+  if (t === null) { dot.setAttribute('cx', -99); dot.setAttribute('cy', -99); return; }
+  let best = MAPPTS[0];
+  for (const p of MAPPTS) if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+  dot.setAttribute('cx', best.x);
+  dot.setAttribute('cy', best.y);
+}
+
+/* Click the map to move the time cursor there: finding a stretch on the map
+   and then hunting for it on the time axis is the tedious half of reading a
+   recording, and the two views already share a clock. */
+function mapClickInit() {
+  const svg = document.getElementById('map');
+  svg.addEventListener('click', ev => {
+    if (!MAPPTS.length || !DATA) return;
+    const r = svg.getBoundingClientRect();
+    const x = (ev.clientX - r.left) / r.width * 600;
+    const y = (ev.clientY - r.top) / r.height * 380;
+    let best = MAPPTS[0], bd = Infinity;
+    for (const p of MAPPTS) {
+      const d2 = (p.x - x) ** 2 + (p.y - y) ** 2;
+      if (d2 < bd) { bd = d2; best = p; }
+    }
+    let bi = 0;
+    for (let i = 0; i < DATA.samples.length; i++)
+      if (Math.abs(DATA.samples[i].t - best.t) < Math.abs(DATA.samples[bi].t - best.t)) bi = i;
+    setCursor(bi);
+  });
+}
+
 /* ---------- cursor ---------- */
 function setCursor(i) {
   if (!DATA || !DATA.samples.length) return;
@@ -682,18 +1025,24 @@ function setCursor(i) {
   const S = DATA.samples;
   const valid = i !== null && i >= 0 && i < S.length;
   const s = valid ? S[i] : null;
-  const tMax = S[S.length - 1].t || 1;
+  const tMax = spanOf(DATA);
 
   document.querySelectorAll('svg[data-chan]').forEach(svg => {
+    const ch = CHANS.find(c => c.id === svg.dataset.chan);
+    // The other streams do not share the firmware's sample times, so read them
+    // at the cursor's moment instead of at its index.
+    const row = valid && ch ? at(ch, s.t) : null;
     const line = svg.querySelector('.cursorline');
     const x = valid ? xScale(s.t, tMax, plotW) : 0;
     line.setAttribute('opacity', valid ? 0.5 : 0);
     line.setAttribute('x1', x); line.setAttribute('x2', x);
     svg.querySelectorAll('.cursordot').forEach(dot => {
-      const v = valid ? s[dot.dataset.key] : null;
+      const v = row ? row[dot.dataset.key] : null;
       if (v === null || v === undefined || Number.isNaN(v)) { dot.setAttribute('opacity', 0); return; }
       dot.setAttribute('opacity', 1);
-      dot.setAttribute('cx', x); dot.setAttribute('cy', svg._y(v));
+      // On the dot's own time, not the cursor's: a 1 Hz fix sits where it was
+      // measured, and the gap to the cursor line is the honest picture of it.
+      dot.setAttribute('cx', xScale(row.t, tMax, plotW)); dot.setAttribute('cy', svg._y(v));
     });
   });
 
@@ -704,9 +1053,10 @@ function setCursor(i) {
       node.textContent = ch && ch.series.length === 1 ? '—' : '';
       return;
     }
+    const row = at(ch, s.t);
     ch.series.forEach((ser, n) => {
       if (n) node.append(document.createTextNode('  '));
-      const v = s[ser.key];
+      const v = row ? row[ser.key] : null;
       const strong = document.createElement('span');
       strong.className = 'rv';
       strong.style.color = 'var(--s' + ser.slot + ')';
@@ -722,7 +1072,7 @@ function setCursor(i) {
 function nearest(clientX, target) {
   const rect = target.getBoundingClientRect();
   const S = DATA.samples;
-  const tMax = S[S.length - 1].t || 1;
+  const tMax = spanOf(DATA);
   const px = (clientX - rect.left) / rect.width * plotW;
   const t = (px - PAD.l) / (plotW - PAD.l - PAD.r) * tMax;
   let best = 0, bd = Infinity;
@@ -766,14 +1116,17 @@ function renderSummary() {
   const biases = ['wx', 'wy', 'wz'].map(k => mean(col(S, k))).filter(v => v !== null);
   const worstBias = biases.length ? biases.reduce((a, b) => Math.abs(b) > Math.abs(a) ? b : a, 0) : null;
 
+  const kmh = col(DATA.gps, 'kmh');
+
   const tiles = [
     ['Samples', String(S.length), ''],
     ['Duur', fmt(dur, 1), 's'],
     ['Remlicht aan', S.length ? Math.round(on / S.length * 100) + '%' : '--', ''],
     ['|a| in rust', mags.length ? fmt(mean(mags), 3) : '--', 'g'],
-    ['Grootste gyro-bias', worstBias === null ? '--' : fmt(worstBias, 1), '°/s'],
-    ['Cursor', '—', '', 'cursorTime']
+    ['Grootste gyro-bias', worstBias === null ? '--' : fmt(worstBias, 1), '°/s']
   ];
+  if (kmh.length) tiles.push(['Topsnelheid (GPS)', fmt(Math.max(...kmh), 1), 'km/h']);
+  tiles.push(['Cursor', '—', '', 'cursorTime']);
   for (const [k, v, u, id] of tiles) {
     const d = document.createElement('div'); d.className = 'stat';
     const kk = document.createElement('div'); kk.className = 'k'; kk.textContent = k;
@@ -790,7 +1143,8 @@ function renderSummary() {
     const chip = document.createElement('div');
     chip.className = 'chip ' + c.level;
     const tag = document.createElement('span'); tag.className = 'tag';
-    tag.textContent = c.level === 'fail' ? 'FOUT' : c.level === 'warn' ? 'LET OP' : 'OK';
+    tag.textContent = c.level === 'fail' ? 'FOUT' : c.level === 'warn' ? 'LET OP'
+                    : c.level === 'info' ? 'BRON' : 'OK';
     const body = document.createElement('span');
     body.append(document.createTextNode(c.text));
     if (c.detail) {
@@ -805,8 +1159,8 @@ function renderSummary() {
 function renderTable() {
   const t = document.getElementById('table');
   t.textContent = '';
-  const keys = ['t'].concat(CHANS.flatMap(c => c.series.map(s => s.key)));
-  const labels = ['t (s)'].concat(CHANS.flatMap(c => c.series.map(s => s.label + (c.unit ? ' (' + c.unit + ')' : ''))));
+  const cols = [].concat(...CHANS.map(c => c.series.map(s => ({ ch: c, key: s.key, label: s.label }))));
+  const labels = ['t (s)'].concat(cols.map(c => c.label + (c.ch.unit ? ' (' + c.ch.unit + ')' : '')));
   const thead = document.createElement('thead');
   const hr = document.createElement('tr');
   for (const l of labels) { const th = document.createElement('th'); th.scope = 'col'; th.textContent = l; hr.append(th); }
@@ -815,12 +1169,17 @@ function renderTable() {
   for (const s of DATA.samples) {
     const tr = document.createElement('tr');
     if (s.braking) tr.className = 'braking';
-    keys.forEach((k, i) => {
+    const tt = document.createElement('td');
+    tt.textContent = fmt(s.t, 2);
+    tr.append(tt);
+    for (const c of cols) {
       const td = document.createElement('td');
-      const ch = i === 0 ? null : CHANS.find(c => c.series.some(x => x.key === k));
-      td.textContent = i === 0 ? fmt(s.t, 2) : fmt(s[k], ch ? ch.dec : 2);
+      // The rows are the firmware's. A GPS or phone column shows its nearest
+      // reading in time, which is why a 1 Hz fix repeats down a run of samples.
+      const row = c.ch.rows ? at(c.ch, s.t) : s;
+      td.textContent = fmt(row ? row[c.key] : null, c.ch.dec);
       tr.append(td);
-    });
+    }
     tb.append(tr);
   }
   t.append(tb);
@@ -832,6 +1191,7 @@ function show(d) {
   CHANS = channels(d);
   cursor = null;
   renderSummary();
+  mapBuild();
   renderStack();
   renderTable();
   setCursor(null);
@@ -907,6 +1267,7 @@ function boot() {
 
   wireCursor();
   if (ENTRIES.length) {
+    mapClickInit();
     pick(0, sel).then(() => requestAnimationFrame(() => { measure(); renderStack(); setCursor(null); }));
   } else {
     document.getElementById('status').textContent =

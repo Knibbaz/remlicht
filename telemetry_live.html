@@ -155,6 +155,22 @@
     </div>
   </div>
 
+  <!-- Wat er WERKELIJK in NVS staat, niet wat de broncode als default noemt.
+       Die twee liepen een hele testdag uiteen: configLoad() gebruikt de
+       waarden uit de code alleen als NVS nog leeg is, dus het aanpassen van
+       een literal deed niets en niemand zag dat het bord op de fietsdrempels
+       stond terwijl er in een auto werd getest. -->
+  <div class="card" id="cfgCard" hidden>
+    <h2>Instellingen op het apparaat</h2>
+    <div id="cfgGrid" style="display:grid;grid-template-columns:auto 1fr;gap:6px 12px;
+                             align-items:center;font-size:13px"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="act" id="btnCfgSave" disabled>Opslaan</button>
+      <button class="act" id="btnCfgReload">Opnieuw uitlezen</button>
+      <span class="msg" id="cfgMsg"></span>
+    </div>
+  </div>
+
   <div class="card" id="cmdCard" hidden>
     <h2>Commando's</h2>
     <div class="row">
@@ -296,6 +312,7 @@ async function connectBle() {
       showDevInfo(JSON.parse(dec.decode(await (await svc.getCharacteristic(INFO)).readValue())));
       $('cmdCard').hidden = false;
       $('calCard').hidden = false;
+      cfgRead();
     } catch (e) { /* DEVINFO is optional for the live view */ }
 
     const ch = await svc.getCharacteristic(TELE);
@@ -400,6 +417,128 @@ function startGps() {
 
   $('btnGps').textContent = 'GPS uitzetten';
   msg('GPS actief. Snelheid komt uit Doppler, ~1 Hz met een halve seconde vertraging.');
+}
+
+/* ---------- device settings ----------
+
+   Reads the config characteristic and shows what is actually stored, which is
+   not the same thing as what the source says. configLoad() in the firmware
+   only falls back to the literals in the code when NVS is empty, so editing a
+   default and reflashing changes nothing on a board that has been configured
+   once -- and nothing anywhere said so. A whole afternoon of car testing ran
+   on the bicycle thresholds (0.04 g) for exactly that reason.
+
+   Editable, because the settings worth seeing are the ones worth changing on
+   the spot: thresholds for a car are not thresholds for a bike, and finding
+   that out means trying one and then the other on the same stretch of road. */
+
+const CFG_FIELDS = [
+  { k: 'profile',    label: 'profiel',       step: 1,    hint: '0 = auto, 1 = fiets' },
+  { k: 'thLight',    label: 'drempel aan',   step: 0.01, unit: 'g' },
+  { k: 'thHard',     label: 'drempel vol',   step: 0.01, unit: 'g' },
+  { k: 'bright',     label: 'helderheid',    step: 5,    hint: '0-255' },
+  { k: 'filterMs',   label: 'filter',        step: 10,   unit: 'ms' },
+  { k: 'holdMs',     label: 'vasthouden',    step: 100,  unit: 'ms' },
+  { k: 'freezeMs',   label: 'freeze',        step: 500,  unit: 'ms' },
+  { k: 'sleepMin',   label: 'slaap na',      step: 1,    unit: 'min' },
+];
+let CFGNOW = null;      // wat het apparaat NU heeft, zoals uitgelezen
+let CFGBASE = null;     // dezelfde waarden, onaangeroerd, om tegen te diffen
+
+async function cfgRead() {
+  if (!transport || transport.kind !== 'ble') return;
+  try {
+    const dec = new TextDecoder();
+    const ch = await transport.svc.getCharacteristic(CFG);
+    CFGNOW = JSON.parse(dec.decode(await ch.readValue()));
+    CFGBASE = { ...CFGNOW };
+    cfgRender();
+    $('cfgCard').hidden = false;
+    $('cfgMsg').textContent = '';
+  } catch (e) {
+    $('cfgMsg').textContent = 'Uitlezen mislukt: ' + e.message;
+  }
+}
+
+function cfgRender() {
+  const grid = $('cfgGrid');
+  grid.textContent = '';
+  if (!CFGNOW) return;
+  const add = (label, node) => {
+    const l = document.createElement('div');
+    l.textContent = label;
+    l.style.color = 'var(--dim)';
+    grid.append(l, node);
+  };
+  for (const f of CFG_FIELDS) {
+    if (!(f.k in CFGNOW)) continue;
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;gap:8px;align-items:center';
+    const inp = document.createElement('input');
+    inp.type = 'number';
+    inp.step = f.step;
+    inp.value = CFGNOW[f.k];
+    inp.dataset.key = f.k;
+    inp.style.cssText = 'width:90px;background:#1b2027;color:var(--fg);border:1px solid var(--line);'
+                      + 'border-radius:7px;padding:5px 7px;font:13px ui-monospace,Menlo,monospace';
+    inp.addEventListener('input', () => { $('btnCfgSave').disabled = false; });
+    wrap.append(inp);
+    if (f.unit || f.hint) {
+      const u = document.createElement('span');
+      u.style.color = 'var(--dim)';
+      u.style.fontSize = '12px';
+      u.textContent = f.unit || f.hint;
+      wrap.append(u);
+    }
+    add(f.label, wrap);
+  }
+  for (const [k, label] of [['alwaysOn', 'altijd aan'], ['compFilter', 'gyro-filter']]) {
+    if (!(k in CFGNOW)) continue;
+    const b = document.createElement('button');
+    b.className = 'act';
+    b.style.padding = '4px 10px';
+    b.textContent = CFGNOW[k] ? 'aan' : 'uit';
+    b.addEventListener('click', () => {
+      CFGNOW[k] = !CFGNOW[k];
+      b.textContent = CFGNOW[k] ? 'aan' : 'uit';
+      $('btnCfgSave').disabled = false;
+    });
+    add(label, b);
+  }
+  if (CFGNOW.alias !== undefined) {
+    const v = document.createElement('div');
+    v.style.cssText = 'font:13px ui-monospace,Menlo,monospace;color:var(--fg)';
+    v.textContent = CFGNOW.alias || '(geen)';
+    add('alias', v);
+  }
+}
+
+async function cfgSave() {
+  if (!transport || transport.kind !== 'ble' || !CFGNOW) return;
+  const out = {};
+  for (const inp of $('cfgGrid').querySelectorAll('input[data-key]')) {
+    const v = Number(inp.value);
+    // Only what actually changed. The firmware merges over its current config,
+    // so sending everything back would overwrite a value some other client
+    // altered between the read and this write.
+    if (!isNaN(v) && v !== Number(CFGNOW[inp.dataset.key])) out[inp.dataset.key] = v;
+  }
+  // De toggles net zo behandelen als de getallen: alleen meesturen wanneer ze
+  // echt zijn omgezet. Ze altijd meesturen zou een instelling terugschrijven
+  // die een ander scherm tussen het uitlezen en dit opslaan had veranderd --
+  // precies wat de diff hierboven voorkomt.
+  for (const k of ['alwaysOn', 'compFilter'])
+    if (k in CFGNOW && CFGBASE && CFGNOW[k] !== CFGBASE[k]) out[k] = CFGNOW[k];
+  if (!Object.keys(out).length) { $('cfgMsg').textContent = 'Niets gewijzigd.'; return; }
+  try {
+    const ch = await transport.svc.getCharacteristic(CFG);
+    await ch.writeValue(new TextEncoder().encode(JSON.stringify(out)));
+    $('cfgMsg').textContent = 'Opgeslagen: ' + JSON.stringify(out);
+    $('btnCfgSave').disabled = true;
+    setTimeout(cfgRead, 300);   // lees terug wat het apparaat er echt van maakte
+  } catch (e) {
+    $('cfgMsg').textContent = 'Opslaan mislukt: ' + e.message;
+  }
 }
 
 /* ---------- the calibration ride ----------
@@ -907,6 +1046,8 @@ $('btnGps').addEventListener('click', startGps);
 $('btnImu').addEventListener('click', startImu);
 $('btnCalStart').addEventListener('click', startCal);
 $('btnCalReset').addEventListener('click', resetCal);
+$('btnCfgSave').addEventListener('click', cfgSave);
+$('btnCfgReload').addEventListener('click', cfgRead);
 $('btnCalApply').addEventListener('click', () => {
   if (!calResult || !calResult.axis) return;
   const cmd = 'FWD ' + calResult.axis.map(v => v.toFixed(3)).join(',');

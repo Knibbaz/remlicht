@@ -1389,32 +1389,21 @@ void updateLeds() {
   }
 
   // From here on, we use 'holdF' instead of 'f' to render the LEDs
-  if (cfg.profile == 0) {
-    // CAR PROFILE: All LEDs on, brightness scales with brake force.
-    // Linear map holdF in [0,1] -> brightness in [90,255] (8-bit PWM range);
-    // 90 is the dimmest visible level chosen for the just-triggered case
-    // (holdF -> 0+), 255 is max brightness at holdF = 1 (thresholdHard).
-    uint8_t level = 90 + (uint8_t)(165 * holdF); // brighter the harder you brake
-    
-    if (holdF > 0) {
-        fill_solid(leds, NUM_LEDS, activeColor);
-        FastLED.setBrightness(level);
-    } else {
-        fill_solid(leds, NUM_LEDS, CRGB::Black); // Turn off if not braking
-    }
-  } else {
-    // BIKE PROFILE: Rising bar, number of LEDs scales with brake force.
-    // Linear map holdF in [0,1] -> lit count in [0, NUM_LEDS], rounded to the
-    // nearest integer LED count.
+  //
+  // TEMPORARY (2026-08-08): beide profielen gebruiken de balk-weergave zodat
+  // de remkracht inzichtelijk is tijdens het testen in de auto. De auto-
+  // helderheidsmodus was lastiger in één oogopslag te lezen. Terugdraaien
+  // zodra de drempels zijn ingeregeld:
+  //   profiel 0 (auto) → alle LEDs aan, helderheid schaalt met remkracht.
+  //   profiel 1 (fiets) → oplopende balk, aantal LEDs schaalt met remkracht.
+  if (holdF > 0) {
     int lit = (int)roundf(holdF * NUM_LEDS);
     for (int i = 0; i < NUM_LEDS; i++) {
-      if (i < lit) {
-        leds[i] = activeColor;
-      } else {
-        leds[i] = CRGB::Black;
-      }
+      leds[i] = (i < lit) ? activeColor : CRGB::Black;
     }
     FastLED.setBrightness(cfg.brightness);
+  } else {
+    fill_solid(leds, NUM_LEDS, CRGB::Black);
   }
   FastLED.show();
 }
@@ -1976,9 +1965,9 @@ void loop() {
   // Catch-up is capped: after a stall (an OTA, a long I2C retry) an
   // uncapped deadline would fire repeatedly to "make up" samples that no
   // longer describe anything.
-  if ((int32_t)(millis() - prevTelemetry) >= 0) {
+  if (millis() - prevTelemetry >= 100) {
     prevTelemetry += 100;
-    if ((int32_t)(millis() - prevTelemetry) > 500) prevTelemetry = millis() + 100;
+    if (millis() - prevTelemetry > 500) prevTelemetry = millis();
     char t[224];
 
     #if DEV_MODE

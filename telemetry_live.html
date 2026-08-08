@@ -177,6 +177,11 @@
        stond terwijl er in een auto werd getest. -->
   <div class="card" id="cfgCard" hidden>
     <h2>Instellingen op het apparaat</h2>
+    <div id="profToggle" style="display:flex;gap:8px;margin-bottom:12px">
+      <button class="act" id="btnProfAuto" style="flex:1;padding:12px;font-size:15px;font-weight:600">Auto</button>
+      <button class="act" id="btnProfFiets" style="flex:1;padding:12px;font-size:15px;font-weight:600">Fiets</button>
+    </div>
+    <div class="msg" id="profMsg" style="margin-bottom:10px;font-size:13px;font-weight:600"></div>
     <div id="cfgGrid" style="display:grid;grid-template-columns:auto 1fr;gap:6px 12px;
                              align-items:center;font-size:13px"></div>
     <div class="row" style="margin-top:10px">
@@ -527,6 +532,39 @@ function cfgRender() {
     v.style.cssText = 'font:13px ui-monospace,Menlo,monospace;color:var(--fg)';
     v.textContent = CFGNOW.alias || '(geen)';
     add('alias', v);
+  }
+  profileRender();
+}
+
+/* -- profile toggle -- */
+
+function profileRender() {
+  if (!CFGNOW || !('profile' in CFGNOW)) return;
+  const prof = CFGNOW.profile;
+  const autoBtn = $('btnProfAuto');
+  const fietsBtn = $('btnProfFiets');
+  const msg = $('profMsg');
+
+  const on  = 'border-color:var(--ok);background:#1a2e20;color:var(--ok);box-shadow:0 0 0 1px var(--ok)';
+  const off = '';
+
+  autoBtn.style.cssText  = prof === 0 ? on : off;
+  fietsBtn.style.cssText = prof === 1 ? on : off;
+  msg.textContent = prof === 0
+    ? 'Auto-profiel · drempel ' + Number(CFGNOW.thLight).toFixed(3) + ' g aan / ' + Number(CFGNOW.thHard).toFixed(3) + ' g vol'
+    : 'Fiets-profiel · drempel ' + Number(CFGNOW.thLight).toFixed(3) + ' g aan / ' + Number(CFGNOW.thHard).toFixed(3) + ' g vol';
+}
+
+async function profileSet(val) {
+  if (!transport || transport.kind !== 'ble') return;
+  try {
+    const ch = await transport.svc.getCharacteristic(CFG);
+    await ch.writeValue(new TextEncoder().encode(JSON.stringify({ profile: val })));
+    // Feedback gaat via de lampjes op het apparaat: bij een profielwissel zie
+    // je direct of de balk-weergave of helderheidsmodus actief is.
+    setTimeout(cfgRead, 300);
+  } catch (e) {
+    $('profMsg').textContent = 'Profiel wisselen mislukt: ' + e.message;
   }
 }
 
@@ -1130,6 +1168,8 @@ $('btnCalStart').addEventListener('click', startCal);
 $('btnCalReset').addEventListener('click', resetCal);
 $('btnCfgSave').addEventListener('click', cfgSave);
 $('btnCfgReload').addEventListener('click', cfgRead);
+$('btnProfAuto').addEventListener('click', () => profileSet(0));
+$('btnProfFiets').addEventListener('click', () => profileSet(1));
 $('btnInst1').addEventListener('click', async () => {
   await sendCmd('CAL');
   $('instHint').textContent = 'Kalibreren duurt ~1 s en mislukt als de unit beweegt. Even stil houden.';

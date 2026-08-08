@@ -205,7 +205,8 @@ void configLoad() {
   prefs.begin("remlicht", true);
   if (!prefs.isKey("prof")) {
     prefs.end();
-    configDefaults(0); // Standaard autoprofiel
+    configDefaults(0); // Standaardprofiel (0=auto). Keep in sync with the
+                       // fallback argument to getUChar a few lines below.
     configSave();
     configDump("first boot, defaults written to NVS");
     return;
@@ -681,16 +682,17 @@ bool imuReadGyro(float &gx, float &gy, float &gz) {
 // the housing are additionally rejected via a total-magnitude check (see
 // below) since gravity tracking alone lags behind a quick reorientation.
 //
-// ---- Accel-gate constants (thresholds on estimated linear acceleration) ----
-// Below GATE_LO g of apparent linear acceleration the accelerometer is taken
-// at face value and corrects the tilt reference at the full rate. Above
-// GATE_HI it is not trusted at all and the reference coasts on the gyro. In
-// between the weight fades linearly. GATE_LO sits above the ~0.02 g noise
-// floor of these parts but below the bike profile's thresholdLight (0.04 g),
-// so the reference starts freezing at the same moment the light starts
-// coming on -- which is the whole point: no wash-out during the brake.
-#define GATE_LO 0.05f
-#define GATE_HI 0.12f
+// ---- Accel-gate thresholds (dynamic, per the active profile) ----
+// The gate freezes the tilt reference when linear acceleration is detected,
+// so a sustained brake is not filtered away as "the new gravity direction".
+// The key invariant: gateHi MUST NOT exceed thresholdLight. If it does, a
+// gentle brake (0.08-0.10 g in a car) sits inside the gate's transition
+// band -- the reference is still being pulled toward the brake vector -- and
+// the signal washes out halfway through the stop. Tying gateHi to the
+// threshold guarantees the reference is fully frozen at the moment the
+// first LED comes on, regardless of which profile is active.
+// gateLo is half the threshold, clamped above the ~0.02 g noise floor of
+// these parts, so the gate does not chatter at rest.
 //
 // ---- MATH NOTE: discrete exponential moving average (EMA) as a low-pass ----
 // Every filter in this file (gravity tracking here, and the brakeG filter
@@ -768,6 +770,12 @@ void fwdReset() {
   }
   fwdSkew = 0;
   fwdN = 0;   // back to fast learning: there is no evidence behind this guess
+  // A repositioned module must actually be allowed to LEARN again.
+  // Leaving fwdLocked true while discarding the axis would freeze a
+  // wrong guess forever: updateTravelAxis() returns immediately when
+  // locked, so the unit would never recover without a factory reset.
+  fwdLocked = false;
+  lockDrifted = false;
 }
 
 void updateTravelAxis(float hx, float hy, float hz, float hmag,
@@ -944,6 +952,7 @@ void lockCapture(float hx, float hy, float hz, float hmag, float yaw, float dt) 
   if (gn > 1e-6f) { lockGravX = gravX / gn; lockGravY = gravY / gn; lockGravZ = gravZ / gn; }
 
   fwdLocked = true;
+  lockDrifted = false;   // a fresh lock supersedes any old drift warning
   fwdSkew = 0;
   fwdN = 0;
   lockArmedUntil = 0;
@@ -962,7 +971,7 @@ void lockCapture(float hx, float hy, float hz, float hmag, float yaw, float dt) 
 // is measured rather than inferred: during a ride the reference carries the
 // filter's lag and any residual gyro drift, and judging a mounting by it would
 // unlock a perfectly good unit halfway down a hill.
-#define LOCK_TILT_MAX_DEG 20.0f
+#define LOCK_TILT_MAX_DEG 45.0f   // was 20.0f: a bike on its kickstand already leans 15-20 degrees
 
 bool lockDrifted = false;   // surfaced in devinfo so the app can say so
 
@@ -1106,7 +1115,12 @@ void updateBrakeDetection(float dt) {
   float linVec = sqrtf(dx * dx + dy * dy + dz * dz);
   float linMag = sqrtf(2.0f * max(0.0f, magN - 1.0f));
   float lin = max(linVec, linMag);
-  float trust = constrain(1.0f - (lin - GATE_LO) / (GATE_HI - GATE_LO), 0.0f, 1.0f);
+  // Dynamic gate: fully frozen by the time the brake light comes on,
+  // regardless of profile. A car at 0.08 g was sitting inside the old
+  // static band (0.05-0.12) and washing out over seconds.
+  float gateHi = cfg.thresholdLight;
+  float gateLo = max(0.035f, 0.5f * gateHi);
+  float trust = constrain(1.0f - (lin - gateLo) / max(0.01f, gateHi - gateLo), 0.0f, 1.0f);
 
   // Without a gyro there is no second source: the accel is the only tilt
   // reference there is, so gating it would freeze the estimate forever.
@@ -1272,6 +1286,12 @@ void updateBrakeDetection(float dt) {
     updateTravelAxis(hx, hy, hz, hmag, yaw, dt);
     fwdMaybeSave();
   }
+  // lock window timeout must also run without a gyro, or a unit whose gyro
+  // is absent or whose compFilter is off stays permanently armed with
+  // farm:true in its devinfo until the next reboot.
+  if (!haveGyro && lockArmedUntil && millis() >= lockArmedUntil && !lockInEvent) {
+    lockGiveUp("no braking seen in the window");
+  }
 
   // braking = deceleration along the direction of travel
   float raw = max(0.0f, -lx);
@@ -1433,7 +1453,7 @@ void devInfoPublish() {
   // skew 0, which is the v0.4.0 X-forward assumption as a starting guess.
   // Generous, and deliberately so: snprintf TRUNCATES rather than failing, and
   // a truncated document here is invalid JSON that takes the client's
-  // pre-flight demo check down with it. Worst case of the format below is 219
+  // pre-flight demo check down with it. Worst case of the format below is ~264 bytes
   // bytes with a full-length name; unlike the 10 Hz telemetry frame there is
   // no MTU ceiling to respect, because this is a read (which falls back to
   // ATT_READ_BLOB for long values), not a notification.

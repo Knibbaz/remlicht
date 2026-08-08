@@ -118,11 +118,11 @@
 // peripheral pulling it high during reset can prevent the board from booting.
 // Safe alternatives: 21, 22, 25, 26, 27, 32, 33.
 #define LED_PIN       13
-#define NUM_LEDS      12 // <-- set to the number of leds on your ring/strip
+#define NUM_LEDS      12
 #define I2C_SDA       21
 #define I2C_SCL       22
-#define IMU_INT_PIN   33 // Shared interrupt pin for waking from sleep (MPU/BMI)
-#define FW_VERSION    "0.5.1"
+#define IMU_INT_PIN   33 // Shared interrupt pin for waking from sleep (MPU/BMI) Deze doet nu nog niks
+#define FW_VERSION    "0.5.2"
 #define DEVICE_NAME   "Remlicht" // prefix; full name becomes "Remlicht-XXXX"
 
 // Pairing PIN. Hardcoded for the prototype.
@@ -328,6 +328,7 @@ bool  fwdLocked = false;
 // Gravity in the sensor frame at the moment of locking, as the evidence that
 // the module still hangs the way it did. Unit vector.
 float lockGravX = 0, lockGravY = 0, lockGravZ = 0;
+bool lockDrifted = false;   // surfaced in devinfo so the app can say so
 // Count of learning events behind the current estimate. Drives the adaptive
 // gain in updateTravelAxis: a fresh estimate must move fast (or the first ride
 // spends half an hour with the brake light on the wrong axis), a settled one
@@ -972,8 +973,6 @@ void lockCapture(float hx, float hy, float hz, float hmag, float yaw, float dt) 
 // filter's lag and any residual gyro drift, and judging a mounting by it would
 // unlock a perfectly good unit halfway down a hill.
 #define LOCK_TILT_MAX_DEG 45.0f   // was 20.0f: a bike on its kickstand already leans 15-20 degrees
-
-bool lockDrifted = false;   // surfaced in devinfo so the app can say so
 
 void lockCheckMounting() {
   if (!fwdLocked) return;
@@ -1818,7 +1817,7 @@ void bleStart() {
 // ================== OTA via phone hotspot ==================
 void runOta() {
   otaRequested = false;
-  fill_solid(leds, NUM_LEDS, CRGB(0, 0, 60)); FastLED.show(); // blue = update mode
+  fill_solid(leds, NUM_LEDS, CRGB(0, 0, 0)); FastLED.show(); // blue = update mode
   Serial.printf("OTA: connecting to %s ...\n", otaSsid.c_str());
   
   WiFi.begin(otaSsid.c_str(), otaPass.c_str());
@@ -1897,7 +1896,26 @@ void setup() {
   calLoad();
   
   FastLED.addLeds<WS2812B, LED_PIN, GRB>(leds, NUM_LEDS);
-  FastLED.setBrightness(cfg.brightness);
+  FastLED.setBrightness(64);  // fixed brightness for the test, ignore config
+
+  // -- LED hardware test: R -> G -> B -> rainbow sweep -----------------
+  // If the strip stays white through all of this, the data line is not
+  // reaching the LEDs (broken wire, wrong pin, or driver timing mismatch).
+  #define TEST(ms, r, g, b) \
+    fill_solid(leds, NUM_LEDS, CRGB(r, g, b)); FastLED.show(); delay(ms);
+  TEST(400, 0, 0, 0);    // off (clears any latch from power-up)
+  TEST(500, 255, 0, 0);  // full red
+  TEST(500, 0, 255, 0);  // full green
+  TEST(500, 0, 0, 255);  // full blue
+  // rainbow sweep: hue 0-255 wraps the colour wheel
+  for (int hue = 0; hue < 256; hue += 2) {
+    fill_solid(leds, NUM_LEDS, CHSV(hue, 255, 255));
+    FastLED.show(); delay(10);
+  }
+  TEST(400, 0, 0, 0);    // off again
+  #undef TEST
+  FastLED.setBrightness(cfg.brightness);  // restore user setting
+  // --------------------------------------------------------------------
   
   Wire.begin(I2C_SDA, I2C_SCL);
   pinMode(IMU_INT_PIN, INPUT);

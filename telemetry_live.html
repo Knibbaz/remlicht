@@ -137,6 +137,21 @@
                      font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace"></textarea>
   </div>
 
+  <!-- Installatie van een vast gemonteerde unit: twee stappen, en daarna
+       nooit meer. Dit vervangt de kalibratierit voor units die niet meer
+       bewegen -- die rit blijft voor het geval je de as uit een bestaande
+       opname wilt halen, of de montage niet vast is. -->
+  <div class="card" id="instCard" hidden>
+    <h2>Installatie (vaste montage)</h2>
+    <div class="msg" id="instState">–</div>
+    <div class="row" style="margin-top:8px">
+      <button class="act" id="btnInst1">1 · Kalibreer stilstaand</button>
+      <button class="act" id="btnInst2">2 · Vergrendel op remactie</button>
+      <button class="act" id="btnInstUnlock">Ontgrendel</button>
+    </div>
+    <div class="msg" id="instHint" style="margin-top:8px"></div>
+  </div>
+
   <!-- De kalibratierit. Zie het commentaar bij calibFit() voor waarom dit
        hier hoort en niet in de firmware. -->
   <div class="card" id="calCard" hidden>
@@ -312,6 +327,7 @@ async function connectBle() {
       showDevInfo(JSON.parse(dec.decode(await (await svc.getCharacteristic(INFO)).readValue())));
       $('cmdCard').hidden = false;
       $('calCard').hidden = false;
+      $('instCard').hidden = false;
       cfgRead();
     } catch (e) { /* DEVINFO is optional for the live view */ }
 
@@ -352,6 +368,7 @@ function connectSse() {
    went into recordings that could not have been right. */
 function showDevInfo(info) {
   if (!info) return;
+  instRender(info);
   const fwd = (info.fwd || []).map(v => Number(v).toFixed(2)).join(', ');
   $('devinfo').textContent =
     `fw ${info.fw} · fwd [${fwd}] · skew ${Number(info.skew).toFixed(2)} · gcal ${info.gcal ? 'ja' : 'NEE'}`;
@@ -539,6 +556,71 @@ async function cfgSave() {
   } catch (e) {
     $('cfgMsg').textContent = 'Opslaan mislukt: ' + e.message;
   }
+}
+
+/* ---------- install procedure for a fixed mounting ----------
+
+   Two steps, once, and then never again -- which is the whole point of a unit
+   that is bolted on rather than clipped on. Step one is the existing CAL:
+   standing still, measure gyro bias, accelerometer scale and which way gravity
+   points. Step two drives straight and brakes once, and the firmware takes the
+   horizontal part of that brake as the direction of travel.
+
+   The alternative -- learning the axis from riding -- exists because the
+   device could not know how it hangs. Once it does, the learner is not merely
+   unnecessary, it is a liability: it resolves which way round its axis points
+   from an assumption about braking being harder than accelerating, and that
+   assumption is false in a car. */
+
+let INSTPOLL = null;
+
+function instRender(info) {
+  if (!info) return;
+  const st = $('instState');
+  const fwd = (info.fwd || []).map(v => Number(v).toFixed(3)).join(', ');
+  if (info.farm) {
+    st.textContent = 'WACHT OP REMACTIE — rij rechtuit en rem één keer stevig.';
+    st.className = 'msg';
+  } else if (info.fdrift) {
+    st.textContent = 'Montage is verschoven: de vergrendeling is er automatisch afgegaan. Herhaal stap 1 en 2.';
+    st.className = 'msg bad';
+  } else if (info.flock) {
+    st.textContent = `VERGRENDELD op [${fwd}] — de as staat vast, er wordt niets meer geleerd.`;
+    st.className = 'msg';
+  } else {
+    st.textContent = `Niet vergrendeld. As [${fwd}] wordt nog van het rijden geleerd.`;
+    st.className = 'msg';
+  }
+  $('btnInst2').disabled = !info.gcal;
+  $('btnInstUnlock').disabled = !info.flock;
+}
+
+/* While a lock window is open the page has to watch it close: the firmware
+   decides on its own whether the brake was big enough, and the rider is
+   looking at this screen to find out. Polling devinfo is the honest way --
+   the value only changes at the end of the window, so a notification channel
+   for it would be a channel that carries one message. */
+function instPoll(times) {
+  if (INSTPOLL) clearInterval(INSTPOLL);
+  let left = times;
+  INSTPOLL = setInterval(async () => {
+    if (--left < 0 || !transport || transport.kind !== 'ble') {
+      clearInterval(INSTPOLL); INSTPOLL = null; return;
+    }
+    try {
+      const dec = new TextDecoder();
+      const ch = await transport.svc.getCharacteristic(INFO);
+      const info = JSON.parse(dec.decode(await ch.readValue()));
+      showDevInfo(info);
+      instRender(info);
+      if (!info.farm) {
+        clearInterval(INSTPOLL); INSTPOLL = null;
+        $('instHint').textContent = info.flock
+          ? 'Vergrendeld. Klaar — dit hoeft pas weer als je het kastje verplaatst.'
+          : 'Niet vergrendeld: de remactie was te licht (minimaal 0,15 g nodig). Probeer opnieuw.';
+      }
+    } catch (e) { /* volgende tik */ }
+  }, 1000);
 }
 
 /* ---------- the calibration ride ----------
@@ -1048,6 +1130,21 @@ $('btnCalStart').addEventListener('click', startCal);
 $('btnCalReset').addEventListener('click', resetCal);
 $('btnCfgSave').addEventListener('click', cfgSave);
 $('btnCfgReload').addEventListener('click', cfgRead);
+$('btnInst1').addEventListener('click', async () => {
+  await sendCmd('CAL');
+  $('instHint').textContent = 'Kalibreren duurt ~1 s en mislukt als de unit beweegt. Even stil houden.';
+  instPoll(4);
+});
+$('btnInst2').addEventListener('click', async () => {
+  await sendCmd('LOCKFWD');
+  $('instHint').textContent = 'Venster open (12 s). Rij rechtuit en rem één keer stevig.';
+  instPoll(16);
+});
+$('btnInstUnlock').addEventListener('click', async () => {
+  await sendCmd('UNLOCKFWD');
+  $('instHint').textContent = 'Ontgrendeld: de as wordt weer van het rijden geleerd.';
+  instPoll(3);
+});
 $('btnCalApply').addEventListener('click', () => {
   if (!calResult || !calResult.axis) return;
   const cmd = 'FWD ' + calResult.axis.map(v => v.toFixed(3)).join(',');

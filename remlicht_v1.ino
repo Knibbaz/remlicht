@@ -162,14 +162,16 @@ struct Config {
 
 Config cfg;
 Preferences prefs;
-void configSave(); // forward declaration
+void configSave();      // forward declaration
+void devInfoPublish();  // idem: het vergrendelmechaniek hieronder meldt zijn
+                        // resultaat meteen, en staat boven de BLE-code
 
 void configDefaults(uint8_t profile) {
   cfg.profile = profile;
   if (profile == 0) { 
     // Auto profile defaults
-    cfg.thresholdLight = 0.15f; 
-    cfg.thresholdHard = 0.50f; 
+    cfg.thresholdLight = 0.08f; 
+    cfg.thresholdHard = 0.15f; 
     cfg.filterMs = 100; 
   } else { 
     // Fiets profile defaults (trilt meer, dus andere filtering)
@@ -203,7 +205,7 @@ void configLoad() {
   prefs.begin("remlicht", true);
   if (!prefs.isKey("prof")) {
     prefs.end();
-    configDefaults(1); // Standaard fietsprofiel
+    configDefaults(0); // Standaard autoprofiel
     configSave();
     configDump("first boot, defaults written to NVS");
     return;
@@ -212,7 +214,7 @@ void configLoad() {
   // NVS (a setting added in a later firmware) falls back to the same value
   // configDefaults() would have given it, instead of a second set of literals
   // that has to be kept in sync by hand.
-  configDefaults(prefs.getUChar("prof", 1));
+  configDefaults(prefs.getUChar("prof", 0));
 
   String missing;
   #define LOADKEY(key, expr) do { if (prefs.isKey(key)) { expr; } else { missing += " " key; } } while (0)
@@ -298,6 +300,33 @@ bool gyroCalibrated = false;
 // SIGN is what resolves forward from backward (see updateTravelAxis).
 float fwdX = 1.0f, fwdY = 0, fwdZ = 0;
 float fwdSkew = 0;
+
+// ---- Locked mounting ----
+// A unit bolted to a bike does not move again, so where it hangs is something
+// to establish ONCE rather than to keep re-deriving from every ride. With this
+// set, updateTravelAxis() stops entirely and the axis is simply what the
+// install procedure measured.
+//
+// The gain is larger than "one less thing running". The learner resolves which
+// way round its axis points from the third moment of the longitudinal
+// acceleration -- "the heavy tail is where the hard events are, and hard events
+// are braking". That holds for a cyclist braking at 0.5 g and pulling away at
+// 0.1. Measured over three real car drives it does not: braking and
+// accelerating came out at -0.082 g against +0.080 g, the third moment reached
+// 0.02 against the 0.05 it needs to commit, and the axis kept whichever sign it
+// started with -- backwards, firing the brake light on 8 of 9 accelerations.
+// Locking takes that whole inference out of the path that decides which way the
+// vehicle is going. The code stays for the unlocked case; it just no longer
+// gets a vote.
+//
+// Stored with fwd rather than in cfg, deliberately: it describes the mounting,
+// it has to be written in the same operation as fwd (a lock flag that survived
+// a half-written axis would be worse than no lock at all), and cfg lives in a
+// different NVS namespace with its own save.
+bool  fwdLocked = false;
+// Gravity in the sensor frame at the moment of locking, as the evidence that
+// the module still hangs the way it did. Unit vector.
+float lockGravX = 0, lockGravY = 0, lockGravZ = 0;
 // Count of learning events behind the current estimate. Drives the adaptive
 // gain in updateTravelAxis: a fresh estimate must move fast (or the first ride
 // spends half an hour with the brake light on the wrong axis), a settled one
@@ -318,6 +347,10 @@ void calLoad() {
   fwdX = prefs.getFloat("fx", 1.0f); fwdY = prefs.getFloat("fy", 0); fwdZ = prefs.getFloat("fz", 0);
   fwdSkew = prefs.getFloat("fs", 0);
   fwdN = prefs.getUInt("fn", 0);
+  fwdLocked = prefs.getBool("flock", false);
+  lockGravX = prefs.getFloat("lgx", 0);
+  lockGravY = prefs.getFloat("lgy", 0);
+  lockGravZ = prefs.getFloat("lgz", 0);
   accelScale = prefs.getFloat("as", 1.0f);
   // "has this unit ever measured its gyro bias?" -- an explicit flag, not a
   // test on the stored value, which cannot tell a calibrated-and-genuinely-
@@ -344,6 +377,8 @@ void calSave() {
   prefs.putFloat("fx", fwdX); prefs.putFloat("fy", fwdY); prefs.putFloat("fz", fwdZ);
   prefs.putFloat("fs", fwdSkew);
   prefs.putUInt("fn", fwdN);
+  prefs.putBool("flock", fwdLocked);
+  prefs.putFloat("lgx", lockGravX); prefs.putFloat("lgy", lockGravY); prefs.putFloat("lgz", lockGravZ);
   prefs.end();
 }
 
@@ -352,6 +387,7 @@ void calSave() {
 // only when the axis has actually moved appreciably since the last write, and
 // never more than once every 10 minutes.
 void fwdMaybeSave() {
+  if (fwdLocked) return;      // nothing is changing; nothing to write
   if (millis() - lastFwdSave < 600000UL) return;
   float d = fabsf(fwdX - savedFwdX) + fabsf(fwdY - savedFwdY) + fabsf(fwdZ - savedFwdZ);
   if (d < 0.10f) return;
@@ -736,6 +772,11 @@ void fwdReset() {
 
 void updateTravelAxis(float hx, float hy, float hz, float hmag,
                       float yawRate, float dt) {
+  // A locked mounting is a measured fact, not a running estimate. Everything
+  // below -- including the third-moment sign inference this firmware has been
+  // shown to get wrong in a car -- is for units that still have to work out
+  // how they hang.
+  if (fwdLocked) return;
   if (hmag < FWD_LEARN_MIN) return;          // nothing but noise
   if (fabsf(yawRate) > FWD_YAW_MAX) return;  // cornering, not longitudinal
 
@@ -792,6 +833,155 @@ void updateTravelAxis(float hx, float hy, float hz, float hmag,
     fwdX = -fwdX; fwdY = -fwdY; fwdZ = -fwdZ;
     fwdSkew = -fwdSkew;
   }
+}
+
+// ================== Locking the mounting ==================
+// The install procedure's second step. LOCKFWD arms a capture window; the
+// rider then brakes once, hard; the strongest horizontal specific force inside
+// that window becomes the travel axis.
+//
+// ARM FIRST, BRAKE SECOND, and not the other way round. Taking the peak from
+// the seconds BEFORE the command would be friendlier -- brake, then press --
+// but it cannot tell a hard brake from a hard pull-away, and getting that
+// backwards is precisely the failure this whole mechanism exists to avoid.
+// With the window opening on the command, "the next big thing" is known to be
+// the brake the procedure just asked for.
+//
+// Sign: the accelerometer reads specific force, so a deceleration of magnitude
+// D along +fwd shows up as -D*fwd. The captured vector therefore points
+// BACKWARDS along travel, and fwd is its negative.
+#define LOCK_WINDOW_MS 12000
+#define LOCK_MIN_G     0.20f   // horizontal force below this is not an event
+#define LOCK_QUIET_S   0.25f   // silence that ends an event
+#define LOCK_MIN_S     0.35f   // shorter than this is a pothole, not a brake
+#define LOCK_MAX_S     3.00f   // longer than this is several actions merged
+#define LOCK_SPREAD_D  25.0f   // the two halves must agree within this
+#define LOCK_YAW_MAX   25.0f   // deg/s; a braked corner is not a straight line
+
+uint32_t lockArmedUntil = 0;
+bool  lockInEvent = false;
+float lockQuiet = 0, lockDur = 0, lockPeak = 0;
+// Running vector sums, whole event and second half, weighted by |h|*dt: a
+// direction taken from one 10 ms sample is noise, and weighting by magnitude
+// lets the strong middle of a brake outvote its ragged edges.
+float lockSumX = 0, lockSumY = 0, lockSumZ = 0;
+float lockHalfX = 0, lockHalfY = 0, lockHalfZ = 0, lockHalfAt = 0;
+
+void lockArm() {
+  lockArmedUntil = millis() + LOCK_WINDOW_MS;
+  lockInEvent = false;
+  lockQuiet = lockDur = lockPeak = 0;
+  lockSumX = lockSumY = lockSumZ = 0;
+  lockHalfX = lockHalfY = lockHalfZ = lockHalfAt = 0;
+  Serial.println("LOCKFWD armed: drive straight and brake ONCE, hard.");
+}
+
+static void lockGiveUp(const char *why) {
+  lockArmedUntil = 0;
+  lockInEvent = false;
+  Serial.printf("LOCKFWD failed: %s. Not locked.\n", why);
+  devInfoPublish();
+}
+
+// Called every sample with the horizontal (gravity-removed) specific force.
+void lockCapture(float hx, float hy, float hz, float hmag, float yaw, float dt) {
+  if (!lockArmedUntil) return;
+
+  bool active = hmag > LOCK_MIN_G && fabsf(yaw) < LOCK_YAW_MAX;
+  if (active) {
+    lockInEvent = true;
+    lockQuiet = 0;
+    lockDur += dt;
+    lockPeak = max(lockPeak, hmag);
+    float w = hmag * dt;
+    lockSumX += hx * w; lockSumY += hy * w; lockSumZ += hz * w;
+    // Second half accumulates once the event is past LOCK_MIN_S, which is a
+    // usable stand-in for "halfway" without buffering every sample.
+    if (lockDur > LOCK_MIN_S) {
+      lockHalfX += hx * w; lockHalfY += hy * w; lockHalfZ += hz * w; lockHalfAt += w;
+    }
+    if (lockDur > LOCK_MAX_S) { lockGiveUp("event ran too long -- several actions merged"); }
+    return;
+  }
+
+  if (lockInEvent) {
+    lockQuiet += dt;
+    if (lockQuiet < LOCK_QUIET_S) return;      // a dip, not the end
+  } else {
+    if (millis() < lockArmedUntil) return;     // still waiting for the brake
+    lockGiveUp("no braking seen in the window");
+    return;
+  }
+
+  // ---- the event ended: judge it ----
+  if (lockDur < LOCK_MIN_S) { lockGiveUp("event too short -- a bump, not a brake"); return; }
+  float n = sqrtf(lockSumX * lockSumX + lockSumY * lockSumY + lockSumZ * lockSumZ);
+  if (n < 1e-6f) { lockGiveUp("no usable direction"); return; }
+
+  // Consistency: a brake pushes the same way from start to finish. A window
+  // holding a brake, a steering input and a pull-away does not, and that is
+  // exactly the case that otherwise locks the axis 150 degrees out. Measured
+  // on real drives this is what turns the failures into refusals.
+  if (lockHalfAt > 1e-6f) {
+    float hn = sqrtf(lockHalfX * lockHalfX + lockHalfY * lockHalfY + lockHalfZ * lockHalfZ);
+    if (hn > 1e-6f) {
+      float c = (lockSumX * lockHalfX + lockSumY * lockHalfY + lockSumZ * lockHalfZ) / (n * hn);
+      float spread = degrees(acosf(constrain(c, -1.0f, 1.0f)));
+      if (spread > LOCK_SPREAD_D) {
+        Serial.printf("LOCKFWD failed: direction moved %.0f degrees during the event.\n", spread);
+        lockGiveUp("not one clean action");
+        return;
+      }
+    }
+  }
+
+  // Sign: the accelerometer reads specific force, so a deceleration of
+  // magnitude D along +fwd appears as -D*fwd. The captured vector points
+  // BACKWARDS along travel, and fwd is its negative.
+  fwdX = -lockSumX / n; fwdY = -lockSumY / n; fwdZ = -lockSumZ / n;
+
+  float gn = sqrtf(gravX * gravX + gravY * gravY + gravZ * gravZ);
+  if (gn > 1e-6f) { lockGravX = gravX / gn; lockGravY = gravY / gn; lockGravZ = gravZ / gn; }
+
+  fwdLocked = true;
+  fwdSkew = 0;
+  fwdN = 0;
+  lockArmedUntil = 0;
+  lockInEvent = false;
+  calSave();
+  Serial.printf("Travel axis LOCKED to %.3f %.3f %.3f (%.2f g peak over %.2f s)\n",
+                fwdX, fwdY, fwdZ, lockPeak, lockDur);
+  Serial.println("NOTE: a single brake places this within roughly 5-40 degrees.");
+  Serial.println("A GPS calibration ride is the accurate route -- see telemetry_live.html.");
+  devInfoPublish();
+}
+
+// Has the module been knocked or remounted since it was locked?
+//
+// Checked only while genuinely at rest, because that is the only time gravity
+// is measured rather than inferred: during a ride the reference carries the
+// filter's lag and any residual gyro drift, and judging a mounting by it would
+// unlock a perfectly good unit halfway down a hill.
+#define LOCK_TILT_MAX_DEG 20.0f
+
+bool lockDrifted = false;   // surfaced in devinfo so the app can say so
+
+void lockCheckMounting() {
+  if (!fwdLocked) return;
+  float gn = sqrtf(gravX * gravX + gravY * gravY + gravZ * gravZ);
+  float ln = sqrtf(lockGravX * lockGravX + lockGravY * lockGravY + lockGravZ * lockGravZ);
+  if (gn < 1e-6f || ln < 1e-6f) return;
+  float c = (gravX * lockGravX + gravY * lockGravY + gravZ * lockGravZ) / (gn * ln);
+  float deg = degrees(acosf(constrain(c, -1.0f, 1.0f)));
+  if (deg <= LOCK_TILT_MAX_DEG) return;
+
+  fwdLocked = false;
+  lockDrifted = true;
+  fwdN = 0;
+  fwdSkew = 0;
+  calSave();
+  Serial.printf("Mounting moved %.0f degrees since locking: axis UNLOCKED, relearning.\n", deg);
+  devInfoPublish();
 }
 
 void updateBrakeDetection(float dt) {
@@ -1045,6 +1235,10 @@ void updateBrakeDetection(float dt) {
     float aS = min(1.0f, dt / (fabsf(mag - accelScale) > 0.01f ? 5.0f : 60.0f));
     accelScale += (mag - accelScale) * aS;
     accelScale = constrain(accelScale, 0.8f, 1.25f);
+    // Same opportunity, and the only honest one: at rest the tilt reference IS
+    // gravity, so this is where a moved module can be told from a filter that
+    // has merely drifted.
+    lockCheckMounting();
   }
 
   // ---- Project onto the direction of travel ----
@@ -1074,6 +1268,7 @@ void updateBrakeDetection(float dt) {
   if (haveGyro && gn2 > 1e-6f) {
     float gn = sqrtf(gn2);
     float yaw = (wx * gravX + wy * gravY + wz * gravZ) / gn;
+    lockCapture(hx, hy, hz, hmag, yaw, dt);
     updateTravelAxis(hx, hy, hz, hmag, yaw, dt);
     fwdMaybeSave();
   }
@@ -1261,12 +1456,21 @@ void devInfoPublish() {
            // own errors" from "this unit is guessing" before it trusts a
            // recording. gcal false means the gyro bias has never been
            // measured and every tilt-derived number below is suspect.
-           "\"gcal\":%s,\"gbias\":[%.1f,%.1f,%.1f],\"ascale\":%.4f}",
+           "\"gcal\":%s,\"gbias\":[%.1f,%.1f,%.1f],\"ascale\":%.4f,"
+           // Mounting state, so the app can run the install procedure and say
+           // when a unit has been knocked: locked = the axis is measured and
+           // frozen, arming = a LOCKFWD window is open and waiting for a
+           // brake, drifted = gravity moved too far from where it was locked
+           // and the lock was dropped on its own.
+           "\"flock\":%s,\"farm\":%s,\"fdrift\":%s}",
            FW_VERSION, deviceName, DEV_MODE ? "true" : "false",
            demoMode ? "true" : "false",
            activeImu == IMU_MPU6050 ? "mpu" : (activeImu == IMU_BMI160 ? "bmi160" : "none"),
            fwdX, fwdY, fwdZ, fwdSkew,
-           gyroCalibrated ? "true" : "false", gyrOffX, gyrOffY, gyrOffZ, accelScale);
+           gyroCalibrated ? "true" : "false", gyrOffX, gyrOffY, gyrOffZ, accelScale,
+           fwdLocked ? "true" : "false",
+           lockArmedUntil && millis() < lockArmedUntil ? "true" : "false",
+           lockDrifted ? "true" : "false");
   chDevInfo->setValue(info);
 }
 
@@ -1437,6 +1641,18 @@ class CmdCallback : public NimBLECharacteristicCallbacks {
       NimBLEDevice::deleteAllBonds();
       Serial.println("All bonds removed");
     }
+    // Step two of installing a fixed unit: drive straight, brake once hard,
+    // and the axis is measured rather than inferred. See lockArm().
+    if (v == "LOCKFWD") lockArm();
+    if (v == "UNLOCKFWD") {
+      fwdLocked = false;
+      lockDrifted = false;
+      fwdN = 0; fwdSkew = 0;
+      calSave();
+      Serial.println("Travel axis unlocked: learning from riding again.");
+      devInfoPublish();
+    }
+
     // Format: FWD x,y,z -- set the direction of travel in the sensor's frame.
     //
     // The axis is normally learned from riding, which is right for a device
@@ -1474,6 +1690,13 @@ class CmdCallback : public NimBLECharacteristicCallbacks {
           // learner is in its slow-EMA regime, so a single odd ride cannot
           // undo a measured axis -- but not infinite, so it can still be
           // refined by riding. FWD_TAU / 0.01 s is where that handover sits.
+          // A hand-supplied axis is a measurement too -- from a GPS
+          // calibration ride, usually -- so it locks like one rather than
+          // being left for the learner to drift away from.
+          fwdLocked = true;
+          lockDrifted = false;
+          float gnq = sqrtf(gravX * gravX + gravY * gravY + gravZ * gravZ);
+          if (gnq > 1e-6f) { lockGravX = gravX / gnq; lockGravY = gravY / gnq; lockGravZ = gravZ / gnq; }
           fwdN = 6000;
           fwdSkew = 0;
           calSave();

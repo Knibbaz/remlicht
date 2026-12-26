@@ -16,3 +16,7 @@ __pycache__/
 # telemetry_server.py regenerates it on demand.
 telemetry/.tls/
 *.bak
+
+# Host test binary (built by "make -C test"), not source.
+test/run_tests
+test/*.dSYM/

@@ -145,6 +145,13 @@ public:
   // ---- the sample loop ----
   void update(const ImuSample &s, float dt, const BrakeTuning &t);
 
+  // Forces the brake output to zero. Used by production builds in demo mode:
+  // no IMU means no measurement, and a brake light that invents brake events
+  // is worse than one that stays dark -- it trains the traffic behind you to
+  // ignore it. Also stops a stale reading from being notified as telemetry
+  // after the sensor disappears.
+  void clearOutput() { st_.brakeG = 0; }
+
   // DEV_MODE bench aid: a synthetic brake wave for a unit with no IMU. Lives
   // here rather than in the sketch so that "what drives brakeG" has exactly
   // one home, and so a test can assert the wave never leaks into a

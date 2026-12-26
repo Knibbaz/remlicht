@@ -14,6 +14,7 @@ BIN       = run_tests
 
 .PHONY: test clean
 test: $(BIN)
+	cmp ../LampProtocol.h ../lamp/remlicht_lamp/LampProtocol.h
 	./$(BIN)
 
 $(BIN): $(SRC) ../Kinematics.h ../Json.h ../Settings.h ../Vec3.h ../ImuSensor.h

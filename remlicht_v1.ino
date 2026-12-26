@@ -142,6 +142,7 @@
 #include "ImuSensor.h"
 #include "Kinematics.h"
 #include "Settings.h"
+#include "LampLink.h"
 
 // ================== BUILD MODE ==================
 #define DEV_MODE 1   // <-- 0 for production builds. Test at least once with 0 before release!
@@ -191,6 +192,7 @@ char     deviceName[32];      // "Remlicht-XXXX" (+ " dX.Y.Z" in dev mode)
 bool     demoMode = false;    // true when no IMU was found
 uint32_t lastMotion = 0;      // millis() of last significant motion
 bool     otaRequested = false;
+uint8_t  lampLevel = 0;       // brake level sent to the lamps, 0..255
 String   otaSsid, otaPass, otaUrl;
 NimBLECharacteristic *chTelemetry, *chConfig, *chDevInfo;
 
@@ -464,6 +466,10 @@ bool runCalibration() {
 #define COLOR_BRAKE CRGB::Red
 #define COLOR_DEMO  CRGB::Yellow
 
+// Time constants of the fade between brake levels.
+#define FADE_IN_MS   50.0f
+#define FADE_OUT_MS 300.0f
+
 // Fault pattern for "no IMU found", used in production builds where there is
 // no demo wave to render. Slow yellow breathing: same "not a measurement"
 // colour as demo mode, but an idle pulse rather than brake-shaped output, and
@@ -491,7 +497,7 @@ void updateLeds() {
   #if !DEV_MODE
   // No IMU: show the fault, never the brake signal. In DEV_MODE the demo wave
   // drives the normal rendering path instead, which is the point of demo mode.
-  if (demoMode) { renderFault(); return; }
+  if (demoMode) { lampLevel = 0; renderFault(); return; }
   #endif
 
   // Piecewise-linear ramp mapping brakeG (in g) onto a dimensionless 0..1
@@ -520,6 +526,19 @@ void updateLeds() {
     holdTimer = millis(); // Reset so a further decrease gets its own full hold period
   }
 
+  // Fade towards holdF instead of jumping: quick on, so braking is not delayed
+  // noticeably, and slow off, so a signal hovering around the threshold does
+  // not flicker. Both strips render this same value.
+  static float shownF = 0;
+  static uint32_t fadedAt = 0;
+  const uint32_t nowMs = millis();
+  const float tauMs = holdF > shownF ? FADE_IN_MS : FADE_OUT_MS;
+  shownF += (holdF - shownF) * min(1.0f, (nowMs - fadedAt) / tauMs);
+  fadedAt = nowMs;
+  if (holdF == 0 && shownF < 0.02f) shownF = 0;
+
+  lampLevel = (uint8_t)lroundf(shownF * 255);
+
   // From here on, we use 'holdF' instead of 'f' to render the LEDs
   //
   // TEMPORARY (2026-08-08): beide profielen gebruiken de balk-weergave zodat
@@ -528,10 +547,13 @@ void updateLeds() {
   // zodra de drempels zijn ingeregeld:
   //   profiel 0 (auto) → alle LEDs aan, helderheid schaalt met remkracht.
   //   profiel 1 (fiets) → oplopende balk, aantal LEDs schaalt met remkracht.
-  if (holdF > 0) {
-    int lit = (int)roundf(holdF * NUM_LEDS);
+  if (shownF > 0) {
+    // The last LED of the bar is dimmed by the remainder, so the bar grows
+    // smoothly instead of one whole LED at a time.
+    const float lit = shownF * NUM_LEDS;
     for (int i = 0; i < NUM_LEDS; i++) {
-      leds[i] = (i < lit) ? activeColor : CRGB(CRGB::Black);
+      CRGB c = activeColor;
+      leds[i] = c.nscale8((uint8_t)(255 * constrain(lit - i, 0.0f, 1.0f)));
     }
     FastLED.setBrightness(cfg.brightness);
   } else {
@@ -756,6 +778,14 @@ void bleStart() {
 }
 
 // ================== OTA via phone hotspot ==================
+// A failed OTA leaves the radio on the hotspot's channel or switched off; bring
+// the lamp link back.
+static void otaDone() {
+  WiFi.disconnect(true);
+  esp_now_deinit();
+  lampLinkBegin();
+}
+
 void runOta() {
   otaRequested = false;
   // The update indication is currently BLANK rather than blue, so it does not
@@ -770,7 +800,7 @@ void runOta() {
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("OTA: wifi failed");
-    WiFi.disconnect(true); return;
+    otaDone(); return;
   }
 
   Serial.println("OTA: fetching firmware from " + otaUrl);
@@ -782,7 +812,7 @@ void runOta() {
   // to the previous slot: the unit can never brick itself.
   if (r != HTTP_UPDATE_OK) Serial.printf("OTA failed: %s\n", httpUpdate.getLastErrorString().c_str());
 
-  WiFi.disconnect(true);
+  otaDone();
 }
 
 // ================== Sleep ==================
@@ -839,7 +869,7 @@ void setup() {
   calLoad();
 
   FastLED.addLeds<WS2812B, LED_PIN, GRB>(leds, NUM_LEDS);
-  FastLED.setBrightness(64);  // fixed brightness for the test, ignore config
+  FastLED.setBrightness(20);  // low on purpose: USB power, ignore config
 
   // -- LED hardware test: R -> G -> B -> rainbow sweep -----------------
   // If the strip stays white through all of this, the data line is not
@@ -910,6 +940,7 @@ void setup() {
 
   lastMotion = millis();
   bleStart();
+  lampLinkBegin();
 
   // Short startup animation: a running dot, in the same colour the unit will
   // use for braking. Yellow here is your first and earliest warning that this
@@ -955,6 +986,7 @@ void loop() {
   }
 
   updateLeds();
+  lampLinkSend(lampLevel, demoMode);
 
   // telemetry 10x per second
   // Phase-accurate 10 Hz: advance the deadline by exactly 100 ms rather than

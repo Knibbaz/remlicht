@@ -144,6 +144,10 @@ bool I2cImuSensor::detectBmi() {
       // deliberate and survives anyone raising the ODR later (a higher ODR
       // widens the filter with it and would reintroduce the problem).
       i2cWrite(adr, REG_ACC_CONF, 0x28);
+      // The data registers keep delivering samples taken at the reset default of
+      // +/-2g for a few tens of ms. Read with the +/-4g scale they show 2 g at
+      // rest, and the boot calibration rejects the pass as "unit was moving".
+      delay(100);
       Serial.printf("BMI160 found at 0x%02X\n", adr);
       addr_ = adr;
       whoAmI_ = id;
